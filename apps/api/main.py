@@ -2688,7 +2688,10 @@ def _run_vllm_transcription(session: Session, job: ProcessingJob, video: VideoAs
                         break
                     done_count += 1
                     results[idx] = segs
-                    last_reported = 0.3 + 0.38 * done_count / total
+                    # 块完成是按块数算的真实进度，但墙钟推进可能已经跑到它前面
+                    # （3 块时 done=1 只到 0.427，而墙钟可能已到 0.58）——直接赋值会让
+                    # 进度条回退。取两者较大值，保证单调。
+                    last_reported = max(last_reported, 0.3 + 0.38 * done_count / total)
                     _append_job_log(session, job, f"块 {idx + 1}/{total} 转录完成", "info", "transcribing", last_reported)
                 if chunk_error is not None:
                     break
