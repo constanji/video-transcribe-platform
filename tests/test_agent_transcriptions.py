@@ -221,6 +221,41 @@ class AgentTranscriptionsContractTest(unittest.TestCase):
         self.assertIn("transcript", body)
         self.assertIn("segments", body)
 
+    def test_progress_normalized_to_percent(self):
+        # 平台 ProcessingJob.progress 存 0-1 比率，agent 契约必须吐 0-100 整数
+        from apps.api.mcp_asr import _progress_pct
+
+        self.assertEqual(_progress_pct(0.36), 36)
+        self.assertEqual(_progress_pct(0.97), 97)
+        self.assertEqual(_progress_pct(1), 100)
+        self.assertEqual(_progress_pct(1.2), 100)  # 越界钳制
+        self.assertIsNone(_progress_pct(None))
+        self.assertIsNone(_progress_pct("bad"))
+
+        task_id = self._submit()
+        from apps.api.main import Meeting, ProcessingJob, SessionLocal
+
+        with SessionLocal() as session:
+            meeting = session.get(Meeting, task_id)
+            meeting.status = "processing"
+            meeting.video_asset_id = f"asset-{task_id}"
+            session.add(
+                ProcessingJob(
+                    video_asset_id=meeting.video_asset_id,
+                    job_type="transcribe",
+                    status="running",
+                    current_stage="转写中",
+                    progress=0.36,
+                    started_at=datetime.now(timezone.utc),
+                )
+            )
+            session.commit()
+        resp = self.client.get(f"/api/v1/agent/transcriptions/{task_id}", headers=self.headers)
+        self.assertEqual(resp.status_code, 200)
+        body = resp.json()
+        self.assertEqual(body["status"], "transcribing")
+        self.assertEqual(body["progress"], 36)  # 非 0.36——前端按百分数直接渲染
+
 
 if __name__ == "__main__":
     unittest.main()

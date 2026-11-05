@@ -144,6 +144,17 @@ def _get_agent_meeting(session: Session, task_id: str):
 # 状态映射：平台状态 → agent 侧状态
 # ---------------------------------------------------------------------------
 
+def _progress_pct(value) -> int | None:
+    """平台 ProcessingJob.progress 是 0-1 比率（_transcribe_progress 的 overall 等），
+    agent 侧契约统一为 0-100 整数——前端/模型直接按百分数渲染。"""
+    if value is None:
+        return None
+    try:
+        return max(0, min(100, round(float(value) * 100)))
+    except (TypeError, ValueError):
+        return None
+
+
 def _agent_status(session: Session, meeting) -> dict[str, Any]:
     from .main import ProcessingJob
 
@@ -160,9 +171,9 @@ def _agent_status(session: Session, meeting) -> dict[str, Any]:
             progress = _download_progress.get(meeting.id)
         return {"status": "downloading", "progress": None, "stage": progress or "下载音频中", "error": None}
     if status in {"created", "recorded", "processing"}:
-        return {"status": "transcribing", "progress": getattr(job, "progress", None), "stage": getattr(job, "current_stage", None), "error": None}
+        return {"status": "transcribing", "progress": _progress_pct(getattr(job, "progress", None)), "stage": getattr(job, "current_stage", None), "error": None}
     if status == "summarizing":
-        return {"status": "summarizing", "progress": getattr(job, "progress", None), "stage": getattr(job, "current_stage", None), "error": None}
+        return {"status": "summarizing", "progress": _progress_pct(getattr(job, "progress", None)), "stage": getattr(job, "current_stage", None), "error": None}
     if status == "ready":
         return {"status": "completed", "progress": 100, "stage": None, "error": None}
     if status == "failed":
