@@ -2659,26 +2659,47 @@ def _run_vllm_transcription(session: Session, job: ProcessingJob, video: VideoAs
         with concurrent.futures.ThreadPoolExecutor(max_workers=min(chunk_concurrency, len(chunks))) as pool:
             futures = {pool.submit(_worker, idx, path, offset): idx for idx, (path, offset) in enumerate(chunks)}
             done_count = 0
-            for future in concurrent.futures.as_completed(futures):
+            total = len(chunks)
+            # 墙钟平滑推进：≤阈值（默认 45min）音频永远单块，as_completed 只在块完成时
+            # 写一次进度 → 全程卡 0.30 直接跳 100%。改为 wait(timeout=2) 轮询：无新完成块时
+            # 按预估耗时（audio_seconds/48，vLLM 池实测约 40× 实时）把进度从 0.30 平滑推到
+            # 0.65；块完成仍按真实块数跳 0.30+0.38×done/total（真实信号优先，墙钟不回退）。
+            estimated_seconds = max(5.0, float(audio_seconds) / 48.0) if audio_seconds else None
+            started_at = time.monotonic()
+            last_reported = 0.30
+            while futures:
                 session.refresh(job)
                 if job.status == "cancelled":
                     cancel_event.set()
                     return None
-                try:
-                    idx, segs = future.result()
-                except VllmAsrUnavailable as exc:
-                    cancel_event.set()
-                    raise VllmAsrUnavailable(str(exc)) from exc
-                except RuntimeError as exc:
-                    if str(exc) == "任务已取消":
+                done_batch, pending = concurrent.futures.wait(futures, timeout=2.0)
+                for future in done_batch:
+                    try:
+                        idx, segs = future.result()
+                    except VllmAsrUnavailable as exc:
                         cancel_event.set()
-                        return None
-                    chunk_error = str(exc)
-                    cancel_event.set()
+                        raise VllmAsrUnavailable(str(exc)) from exc
+                    except RuntimeError as exc:
+                        if str(exc) == "任务已取消":
+                            cancel_event.set()
+                            return None
+                        chunk_error = str(exc)
+                        cancel_event.set()
+                        break
+                    done_count += 1
+                    results[idx] = segs
+                    last_reported = 0.3 + 0.38 * done_count / total
+                    _append_job_log(session, job, f"块 {idx + 1}/{total} 转录完成", "info", "transcribing", last_reported)
+                if chunk_error is not None:
                     break
-                done_count += 1
-                results[idx] = segs
-                _append_job_log(session, job, f"块 {idx + 1}/{len(chunks)} 转录完成", "info", "transcribing", 0.3 + 0.38 * done_count / len(chunks))
+                if not done_batch and estimated_seconds:
+                    elapsed = time.monotonic() - started_at
+                    wall = 0.30 + 0.35 * min(1.0, elapsed / estimated_seconds)
+                    if wall > last_reported:
+                        # message 不变 → 只更新 progress，不追加日志条目（防 2s 一条刷屏）
+                        _append_job_log(session, job, "正在转录（vLLM 池）", "info", "transcribing", wall)
+                        last_reported = wall
+                futures = pending
         if job.status == "cancelled":
             return None
         if chunk_error is not None or len(results) != len(chunks):
