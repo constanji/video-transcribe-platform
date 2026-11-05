@@ -444,9 +444,17 @@ def _agent_result_payload(session: Session, meeting, include_segments: bool = Tr
 
     include_speakers 关闭（转写设置）时 segments 一律返回 None——前端按
     纯 transcript 文本组装（与旧行为一致），说话人精度问题对下游不可见；
-    segments 仍落库，控制台查看不受影响。
+    开关打开但录音超过分块阈值（默认 45min，必然分块转录、说话人标签为
+    块内独立聚类的近似对齐）同样返回 None；segments 仍落库，控制台查看不受影响。
     """
-    from .main import Summary, _latest_transcript, _transcript_include_speakers, summary_dict
+    from .main import (
+        Summary,
+        VideoAsset,
+        _latest_transcript,
+        _transcript_duration_seconds,
+        _transcript_include_speakers,
+        summary_dict,
+    )
 
     state = _agent_status(session, meeting)
     if state["status"] not in {"completed", "failed", "cancelled"}:
@@ -457,7 +465,8 @@ def _agent_result_payload(session: Session, meeting, include_segments: bool = Tr
         summary = session.scalars(
             select(Summary).where(Summary.video_asset_id == meeting.video_asset_id).order_by(Summary.created_at.desc())
         ).first()
-    want_segments = include_segments and _transcript_include_speakers()
+    duration = _transcript_duration_seconds(session, transcript) if transcript is not None else None
+    want_segments = include_segments and _transcript_include_speakers(duration)
     return {
         "task_id": meeting.id,
         "status": state["status"],

@@ -2865,7 +2865,7 @@ def _wait_summary(session: Session, job: ProcessingJob, settings: dict[str, Any]
 
     def worker() -> None:
         try:
-            source = _transcript_summary_source(transcript)
+            source = _transcript_summary_source(transcript, _transcript_duration_seconds(session, transcript))
             chunk_limit = max(1000, min(int(settings.get("chunk_size") or 4000), 5000))
             context_limit = max(chunk_limit, min(int((settings.get("max_context") or 8000) * 0.65), 6000))
             chunks = _split_summary_text(source, chunk_limit)
@@ -2963,16 +2963,38 @@ def _fmt_summary_clock(value_ms: Any) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 
 
-def _transcript_include_speakers() -> bool:
+def _transcript_include_speakers(duration_seconds: float | None = None) -> bool:
     """说话人标注总开关（转写设置「转写标注说话人」）。关 = 纪要源与 agent 结果都不带说话人，
-    说话人分离精度问题（过切分/碎片簇）即对下游不可见。segments 照常落库，控制台查看不受影响。"""
-    return bool(current_transcription().get("transcript_include_speakers", True))
+    说话人分离精度问题（过切分/碎片簇）即对下游不可见。segments 照常落库，控制台查看不受影响。
+    开时再按时长降级：超过分块阈值（vllm_chunk_threshold_minutes，默认 45min）的录音必然
+    分块转录，说话人标签是块内独立聚类+重叠对齐的近似值，自动关闭标注；时长未知保持旧行为。"""
+    if not bool(current_transcription().get("transcript_include_speakers", True)):
+        return False
+    if not duration_seconds or float(duration_seconds) <= 0:
+        return True
+    threshold_minutes = float(current_transcription().get("vllm_chunk_threshold_minutes") or 45)
+    return float(duration_seconds) <= threshold_minutes * 60
 
 
-def _transcript_summary_source(transcript: Transcript) -> str:
-    """给总结模型保留时间戳与说话人，避免模板要求引用时只能编造。"""
+def _transcript_duration_seconds(session: Session, transcript: Transcript) -> float | None:
+    """转写时长：优先 transcript 落库值，缺失回查 video_assets.duration_seconds。"""
+    if getattr(transcript, "duration_seconds", None):
+        return float(transcript.duration_seconds)
+    if not getattr(transcript, "video_asset_id", None):
+        return None
+    video = session.get(VideoAsset, transcript.video_asset_id)
+    return float(video.duration_seconds) if video and video.duration_seconds else None
+
+
+def _transcript_summary_source(transcript: Transcript, duration_seconds: float | None = None) -> str:
+    """给总结模型保留时间戳与说话人，避免模板要求引用时只能编造。
+
+    duration_seconds 缺省取 transcript 自带时长；超过分块阈值自动去说话人（见 _transcript_include_speakers）。
+    """
     lines: list[str] = []
-    include_speakers = _transcript_include_speakers()
+    include_speakers = _transcript_include_speakers(
+        duration_seconds if duration_seconds is not None else getattr(transcript, "duration_seconds", None)
+    )
     for segment in transcript.segments_json or []:
         text = str(segment.get("text") or "").strip()
         if not text:
