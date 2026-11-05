@@ -405,7 +405,7 @@ def transcribe(
     business_context: str | None = None,
     hotwords: str | None = None,
 ) -> dict[str, Any]:
-    """提交会议音频转写任务（异步）。audio_url 为可内网访问的预签名 GET URL；返回 task_id 后用 asr_status 轮询、asr_result 取结果。提供 template_id 时转录完成后自动生成纪要。"""
+    """提交会议音频转写任务（异步）。audio_url 为可内网访问的预签名 GET URL；返回 task_id 后用 asr_status 轮询、asr_result 取结果。提供 template_id 时转录完成后自动生成纪要。浏览器内录音（麦克风/系统声音）由前端处理：用户说「开始录音」时前端会直接弹出录音面板，你无法也不会被要求开麦；若用户口头请求录音但面板未出现，请引导用户点击输入框旁的麦克风按钮。"""
     from .main import SessionLocal
 
     try:
