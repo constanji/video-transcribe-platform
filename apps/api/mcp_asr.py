@@ -488,15 +488,41 @@ def _find_context_row(session: Session, user_scope: str, session_scope: str):
 
 
 @mcp.tool
-def get_context(session_key: str | None = None, owner: str | None = None) -> dict[str, Any]:
-    """读取当前生效的业务背景与热词（会话级优先，回退用户级长期版本）。owner 传指令中给出的归属标识；转写前可调用确认正确写法。"""
-    from .main import SessionLocal
-    from .meetings import CTX_ANON_SCOPE, CTX_KEY_MAX, CTX_USER_SCOPE, _scope_token
+def get_context(session_key: str | None = None, owner: str | None = None, list_scenes: bool = False) -> dict[str, Any]:
+    """读取业务背景与热词。list_scenes=true：返回该用户全部场景档案清单（scene 名 + 摘要 + 热词 + 更新时间），供判断本场会议属于哪个场景。否则读取当前生效背景（会话级优先，回退用户级长期版本）。owner 传指令中给出的归属标识。"""
+    from .main import BusinessContext, SessionLocal
+    from .meetings import (
+        CTX_ANON_SCOPE,
+        CTX_KEY_MAX,
+        CTX_SCENE_PREFIX,
+        CTX_USER_SCOPE,
+        _scope_token,
+    )
 
     with SessionLocal() as session:
         _, owner_user = _key_principal(session)
         fallback = owner_user.id if owner_user else CTX_ANON_SCOPE
         user_scope = _scope_token(owner, fallback)
+        if list_scenes:
+            rows = session.scalars(
+                select(BusinessContext)
+                .where(
+                    BusinessContext.user_id == user_scope,
+                    BusinessContext.session_key.like(f"{CTX_SCENE_PREFIX}%"),
+                )
+                .order_by(BusinessContext.updated_at.desc())
+            ).all()
+            return {
+                "scenes": [
+                    {
+                        "scene": row.session_key.removeprefix(CTX_SCENE_PREFIX),
+                        "summary": (row.content or "")[:200],
+                        "hotwords": row.hotwords,
+                        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                    }
+                    for row in rows
+                ]
+            }
         key = _scope_token(session_key, "")[:CTX_KEY_MAX]
         row = _find_context_row(session, user_scope, key) if key else None
         scope = None
@@ -514,8 +540,22 @@ def get_context(session_key: str | None = None, owner: str | None = None) -> dic
 
 
 @mcp.tool
-def save_context(content: str, hotwords: str | None = None, session_key: str | None = None, owner: str | None = None) -> dict[str, Any]:
-    """保存业务背景（含本次修正），供后续会话复用。生成纪要并完成「业务背景修正」小节后调用；content 传修正扩充后的完整版本（上限 20000 字）。owner 传指令中给出的归属标识。提供 session_key 时同时写会话级快照与用户级长期版本；hotwords 未传时保留现有值，传空串清空。"""
+def save_context(
+    content: str,
+    hotwords: str | None = None,
+    session_key: str | None = None,
+    scene: str | None = None,
+    owner: str | None = None,
+) -> dict[str, Any]:
+    """保存业务背景（含本次修正），供后续会话复用。content 传修正扩充后的完整版本（上限 20000 字）。owner 传指令中给出的归属标识。
+
+    落库目标三选一：
+    - scene 传场景名（如「内部例会」）：修正只写该场景档案（scene:{名}），不碰用户级默认——
+      同名再调即对该场景做修正编辑（读→改→写回完整版本）；会话快照照写（同会话二轮可读）。
+    - session_key 传会话键（不传 scene）：同时写会话级快照与用户级长期版本（原语义）。
+    - 两者都不传：只写用户级长期版本。
+    hotwords 未传时保留现有值，传空串清空。
+    """
     from .main import SessionLocal
     from .meetings import (
         CTX_ANON_SCOPE,
@@ -524,6 +564,7 @@ def save_context(content: str, hotwords: str | None = None, session_key: str | N
         CTX_USER_SCOPE,
         ContextConflictError,
         _scope_token,
+        scene_scope,
         upsert_context_row,
     )
 
@@ -532,6 +573,10 @@ def save_context(content: str, hotwords: str | None = None, session_key: str | N
         raise ToolError("content 不能为空")
     if len(text) > CTX_CONTENT_MAX:
         raise ToolError(f"content 超过 {CTX_CONTENT_MAX} 字上限")
+    try:
+        scene_key = scene_scope(scene) if scene else None
+    except ValueError as exc:
+        raise ToolError(str(exc)) from exc
     key = _scope_token(session_key, "")[:CTX_KEY_MAX]
     with SessionLocal() as session:
         _, owner_user = _key_principal(session)
@@ -539,12 +584,24 @@ def save_context(content: str, hotwords: str | None = None, session_key: str | N
     user_scope = _scope_token(owner, fallback)
     scopes: list[str] = []
     try:
-        for target in ([key, CTX_USER_SCOPE] if key else [CTX_USER_SCOPE]):
-            upsert_context_row(user_scope, target, text, hotwords, "model")
-            scopes.append("session" if target != CTX_USER_SCOPE else "user")
+        if scene_key is not None:
+            # 场景模式：写会话快照（若有）+ 场景档案，绝不写用户级——
+            # 单场会议的修正不能无差别升级成跨场景长期默认
+            if key:
+                upsert_context_row(user_scope, key, text, hotwords, "model")
+                scopes.append("session")
+            upsert_context_row(user_scope, scene_key, text, hotwords, "model")
+            scopes.append("scene")
+        else:
+            for target in ([key, CTX_USER_SCOPE] if key else [CTX_USER_SCOPE]):
+                upsert_context_row(user_scope, target, text, hotwords, "model")
+                scopes.append("session" if target != CTX_USER_SCOPE else "user")
     except ContextConflictError as exc:
         raise ToolError(str(exc)) from exc
-    return {"saved": True, "scopes": scopes}
+    result: dict[str, Any] = {"saved": True, "scopes": scopes}
+    if scene_key is not None:
+        result["scene"] = (scene or "").strip()[:40]
+    return result
 
 
 # ---------------------------------------------------------------------------

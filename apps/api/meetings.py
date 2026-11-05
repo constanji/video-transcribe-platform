@@ -1019,10 +1019,20 @@ CTX_USER_SCOPE = "__user__"    # 用户级长期默认的哨兵（NULL 不参与
 CTX_ANON_SCOPE = "__anon__"    # 未标识归属（本地调试过渡期）
 CTX_CONTENT_MAX = 20000
 CTX_KEY_MAX = 128
-
+CTX_SCENE_PREFIX = "scene:"    # 场景档案键命名空间（scene:内部例会 / scene:外部客户会议…）
+CTX_SCENE_NAME_MAX = 40
 
 class ContextConflictError(ValueError):
     """并发写入撞唯一约束且回查无行。"""
+
+
+def scene_scope(name: str) -> str:
+    """场景档案键：`scene:{名}`。名裁空白、限 40 字；空名抛 ValueError。
+    与真实会话快照键（Java 会话 id）天然可区分——会话 id 不会带 scene: 前缀。"""
+    cleaned = (name or "").strip()
+    if not cleaned:
+        raise ValueError("场景名不能为空")
+    return f"{CTX_SCENE_PREFIX}{cleaned[:CTX_SCENE_NAME_MAX]}"[:CTX_KEY_MAX]
 
 
 def _scope_token(value: str | None, fallback: str) -> str:

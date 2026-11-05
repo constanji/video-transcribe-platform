@@ -1,0 +1,141 @@
+"""业务背景场景档案（scene:*）契约测试。
+
+覆盖 MCP save_context 的 scene 模式（只写场景档案、修正编辑=同名覆盖、不污染用户级）
+与 get_context 的 list_scenes 发现模式。运行方式：
+`.venv/Scripts/python.exe -m unittest tests.test_scene_contexts -v`
+"""
+
+from __future__ import annotations
+
+import os
+import sys
+import tempfile
+import unittest
+from datetime import datetime, timezone
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import patch
+
+ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT))
+
+_TMP = tempfile.mkdtemp(prefix="scene-ctx-test-")
+os.environ["DATABASE_URL"] = f"sqlite:///{_TMP}/test.db"
+os.environ["STORAGE_ROOT"] = str(Path(_TMP) / "storage")
+
+from apps.api import mcp_asr  # noqa: E402
+from apps.api.meetings import CTX_SCENE_PREFIX, scene_scope  # noqa: E402
+
+OWNER = "plat-scene-user"
+
+
+def _tool(tool_obj):
+    """FastMCP @mcp.tool 包装下取原函数（版本差异兼容）。"""
+    return getattr(tool_obj, "fn", tool_obj)
+
+
+def _fake_principal(_session):
+    return None, SimpleNamespace(id=OWNER, role="user")
+
+
+class SceneScopeTest(unittest.TestCase):
+    def test_scene_scope_normal(self):
+        self.assertEqual(scene_scope("内部例会"), "scene:内部例会")
+
+    def test_scene_scope_rejects_blank(self):
+        with self.assertRaises(ValueError):
+            scene_scope("   ")
+        with self.assertRaises(ValueError):
+            scene_scope("")
+
+    def test_scene_scope_truncates_name(self):
+        key = scene_scope("x" * 200)
+        self.assertTrue(key.startswith(CTX_SCENE_PREFIX))
+        self.assertLessEqual(len(key), 128)
+
+
+class SceneContextToolsTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        from apps.api.main import ApiKey  # noqa: F401  触发建表
+
+    def setUp(self):
+        from apps.api.main import BusinessContext, SessionLocal
+
+        self.SessionLocal = SessionLocal
+        self.BusinessContext = BusinessContext
+        with SessionLocal() as session:
+            # 预置用户级长期默认：scene 模式绝不覆盖它
+            exists = (
+                session.query(BusinessContext)
+                .filter_by(user_id=OWNER, session_key="__user__")
+                .first()
+            )
+            if exists is None:
+                session.add(
+                    BusinessContext(
+                        user_id=OWNER,
+                        session_key="__user__",
+                        content="用户级长期默认内容",
+                        hotwords="默认热词",
+                        source="user",
+                        updated_at=datetime.now(timezone.utc),
+                    )
+                )
+                session.commit()
+
+    def _rows(self, key: str):
+        with self.SessionLocal() as session:
+            row = session.query(self.BusinessContext).filter_by(user_id=OWNER, session_key=key).first()
+            return (row.content, row.hotwords) if row else None
+
+    def test_save_scene_only_writes_scene_and_snapshot(self):
+        with patch.object(mcp_asr, "_key_principal", _fake_principal):
+            result = _tool(mcp_asr.save_context.fn if hasattr(mcp_asr.save_context, "fn") else mcp_asr.save_context)(
+                content="内部例会背景 v1", hotwords="领元", session_key="sess-1", scene="内部例会"
+            )
+        self.assertEqual(result["saved"], True)
+        self.assertIn("scene", result["scopes"])
+        self.assertNotIn("user", result["scopes"])
+        self.assertEqual(self._rows("scene:内部例会"), ("内部例会背景 v1", "领元"))
+        self.assertEqual(self._rows("sess-1"), ("内部例会背景 v1", "领元"))
+        # 用户级未被污染
+        self.assertEqual(self._rows("__user__"), ("用户级长期默认内容", "默认热词"))
+
+    def test_save_scene_again_edits_in_place(self):
+        save = _tool(getattr(mcp_asr.save_context, "fn", mcp_asr.save_context))
+        with patch.object(mcp_asr, "_key_principal", _fake_principal):
+            save(content="v1", scene="外部客户")
+            result = save(content="v2 修正版", scene="外部客户")
+        self.assertEqual(result["scene"], "外部客户")
+        self.assertEqual(self._rows("scene:外部客户")[0], "v2 修正版")
+
+    def test_save_scene_blank_name_rejected(self):
+        save = _tool(getattr(mcp_asr.save_context, "fn", mcp_asr.save_context))
+        with patch.object(mcp_asr, "_key_principal", _fake_principal):
+            with self.assertRaises(Exception):
+                save(content="x", scene="   ")
+
+    def test_list_scenes_returns_only_scene_rows(self):
+        save = _tool(getattr(mcp_asr.save_context, "fn", mcp_asr.save_context))
+        with patch.object(mcp_asr, "_key_principal", _fake_principal):
+            save(content="内部背景", scene="内部例会")
+            save(content="外部背景", scene="外部客户")
+            listed = _tool(getattr(mcp_asr.get_context, "fn", mcp_asr.get_context))(list_scenes=True)
+            # 原语义不受影响：无 scene 行时读回退用户级（必须在 patch 块内，否则走真实
+            # _key_principal 无 header → __anon__ 域 → 查不到 → 假阴性）
+            fallback = _tool(getattr(mcp_asr.get_context, "fn", mcp_asr.get_context))()
+        names = {item["scene"] for item in listed["scenes"]}
+        self.assertIn("内部例会", names)
+        self.assertIn("外部客户", names)
+        # 用户级/会话级行不进清单
+        by_name = {item["scene"]: item for item in listed["scenes"]}
+        self.assertEqual(by_name["外部客户"]["summary"], "外部背景")
+        self.assertNotIn("__user__", {i["scene"] for i in listed["scenes"]})
+        self.assertTrue(all(not i["scene"].startswith("__") for i in listed["scenes"]))
+        self.assertEqual(fallback["content"], "用户级长期默认内容")
+        self.assertEqual(fallback["scope"], "user")
+
+
+if __name__ == "__main__":
+    unittest.main()
