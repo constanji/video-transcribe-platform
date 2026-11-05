@@ -440,8 +440,13 @@ def status(task_id: str) -> dict[str, Any]:
 
 
 def _agent_result_payload(session: Session, meeting, include_segments: bool = True) -> dict[str, Any]:
-    """MCP result 工具与 REST .../result 共用的结果组装。"""
-    from .main import Summary, _latest_transcript, summary_dict
+    """MCP result 工具与 REST .../result 共用的结果组装。
+
+    include_speakers 关闭（转写设置）时 segments 一律返回 None——前端按
+    纯 transcript 文本组装（与旧行为一致），说话人精度问题对下游不可见；
+    segments 仍落库，控制台查看不受影响。
+    """
+    from .main import Summary, _latest_transcript, _transcript_include_speakers, summary_dict
 
     state = _agent_status(session, meeting)
     if state["status"] not in {"completed", "failed", "cancelled"}:
@@ -452,12 +457,13 @@ def _agent_result_payload(session: Session, meeting, include_segments: bool = Tr
         summary = session.scalars(
             select(Summary).where(Summary.video_asset_id == meeting.video_asset_id).order_by(Summary.created_at.desc())
         ).first()
+    want_segments = include_segments and _transcript_include_speakers()
     return {
         "task_id": meeting.id,
         "status": state["status"],
         "error": state["error"],
         "transcript": transcript.text if transcript else None,
-        "segments": transcript.segments_json if (transcript and include_segments) else None,
+        "segments": transcript.segments_json if (transcript and want_segments) else None,
         "summary": summary_dict(summary)["content_markdown"] if summary else None,
     }
 

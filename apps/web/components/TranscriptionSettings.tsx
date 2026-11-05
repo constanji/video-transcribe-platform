@@ -122,6 +122,10 @@ export default function TranscriptionSettings({
       <label className="setting-row"><span><strong>失败时回退 MP4</strong></span><input type="checkbox" checked={data.fallback_to_mp4 !== false} onChange={(e) => patch({ fallback_to_mp4: e.target.checked })} /></label>
       <label className="setting-row"><span><strong>最大并发转录任务</strong><small>MOSS 单模型实例为保证稳定性固定串行执行</small></span><input type="number" value={1} disabled /></label>
       <label className="setting-row"><span><strong>保留时间戳</strong></span><input type="checkbox" checked={data.keep_timestamps !== false} onChange={(e) => patch({ keep_timestamps: e.target.checked })} /></label>
+      <label className="setting-row">
+        <span><strong>转写标注说话人</strong><small>关闭后纪要与 Agent 转写结果不再带说话人标签（说话人分离不准时可关）；控制台分段查看不受影响</small></span>
+        <input type="checkbox" checked={data.transcript_include_speakers !== false} onChange={(e) => patch({ transcript_include_speakers: e.target.checked })} />
+      </label>
       <h3 className="subheading">总结配置</h3>
       <label className="setting-row">
         <span><strong>默认 Provider</strong></span>

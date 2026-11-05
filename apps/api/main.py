@@ -656,6 +656,7 @@ DEFAULT_TRANSCRIPTION = {
     "fallback_to_mp4": True,
     "max_concurrency": 1,
     "keep_timestamps": True,
+    "transcript_include_speakers": True,
     "default_provider": "local",
     "summary_model": "Qwen3.5-4B-Q4_K_M",
     "summary_model_path": DEFAULT_SUMMARY_MODEL_PATH,
@@ -2962,9 +2963,16 @@ def _fmt_summary_clock(value_ms: Any) -> str:
     return f"{hours:02d}:{minutes:02d}:{seconds:02d}" if hours else f"{minutes:02d}:{seconds:02d}"
 
 
+def _transcript_include_speakers() -> bool:
+    """说话人标注总开关（转写设置「转写标注说话人」）。关 = 纪要源与 agent 结果都不带说话人，
+    说话人分离精度问题（过切分/碎片簇）即对下游不可见。segments 照常落库，控制台查看不受影响。"""
+    return bool(current_transcription().get("transcript_include_speakers", True))
+
+
 def _transcript_summary_source(transcript: Transcript) -> str:
     """给总结模型保留时间戳与说话人，避免模板要求引用时只能编造。"""
     lines: list[str] = []
+    include_speakers = _transcript_include_speakers()
     for segment in transcript.segments_json or []:
         text = str(segment.get("text") or "").strip()
         if not text:
@@ -2978,8 +2986,11 @@ def _transcript_summary_source(transcript: Transcript) -> str:
                 raw_start = 0
             start_ms = raw_start if raw_start > 1000 else raw_start * 1000
         stamp = _fmt_summary_clock(start_ms)
-        speaker = str(segment.get("speaker") or "发言人未标注").strip()
-        lines.append(f"[{stamp}] {speaker}：{text}")
+        if include_speakers:
+            speaker = str(segment.get("speaker") or "发言人未标注").strip()
+            lines.append(f"[{stamp}] {speaker}：{text}")
+        else:
+            lines.append(f"[{stamp}] {text}")
     return "\n".join(lines) if lines else transcript.text.strip()
 
 
