@@ -646,6 +646,12 @@ DEFAULT_PARSER = {
     "parsers": {},
 }
 
+# vLLM 单次直转的时长上限（分钟）。与 vLLM 池的 --max-model-len 81920 /
+# max_new_tokens 32768 配套标定：实测 66min 为单次完整转写的上限，取 60 留安全余量。
+# 该值同时被说话人自动降级复用（_transcript_include_speakers），所以 60min 内的
+# 单次转写仍保留说话人标签。
+DEFAULT_VLLM_CHUNK_THRESHOLD_MINUTES = 60
+
 DEFAULT_TRANSCRIPTION = {
     "moss_url": os.getenv("MOSS_URL", "http://localhost:9000"),
     "default_model": "MOSS-Transcribe-Diarize",
@@ -2599,9 +2605,9 @@ def _run_vllm_transcription(session: Session, job: ProcessingJob, video: VideoAs
     if hotwords:
         _append_job_log(session, job, f"热词已随请求提交转录池（{len(hotwords.split(','))} 个）", "info", "transcribe_queued", 0.28)
     chunk_seconds, overlap_seconds, chunk_concurrency = _vllm_chunk_settings(settings)
-    # 混合策略：≤阈值（默认 45min，32768+ 上下文装得下）整段直转，说话人分离最准；
+    # 混合策略：≤阈值（默认 60min，81920 上下文 + 32768 输出装得下）整段直转，说话人分离最准；
     # 超过才分块（时间轴/完整性优先，说话人标签为近似对齐）。
-    threshold_minutes = float(settings.get("vllm_chunk_threshold_minutes") or 45)
+    threshold_minutes = float(settings.get("vllm_chunk_threshold_minutes") or DEFAULT_VLLM_CHUNK_THRESHOLD_MINUTES)
     wav_path = TEMP_DIR / f"vllm-{job.id}.wav"
     chunk_files: list[Path] = []
     try:
@@ -2661,7 +2667,7 @@ def _run_vllm_transcription(session: Session, job: ProcessingJob, video: VideoAs
             futures = {pool.submit(_worker, idx, path, offset): idx for idx, (path, offset) in enumerate(chunks)}
             done_count = 0
             total = len(chunks)
-            # 墙钟平滑推进：≤阈值（默认 45min）音频永远单块，as_completed 只在块完成时
+            # 墙钟平滑推进：≤阈值（默认 60min）音频永远单块，as_completed 只在块完成时
             # 写一次进度 → 全程卡 0.30 直接跳 100%。改为 wait(timeout=2) 轮询：无新完成块时
             # 按预估耗时（audio_seconds/48，vLLM 池实测约 40× 实时）把进度从 0.30 平滑推到
             # 0.65；块完成仍按真实块数跳 0.30+0.38×done/total（真实信号优先，墙钟不回退）。
@@ -2966,13 +2972,15 @@ def _fmt_summary_clock(value_ms: Any) -> str:
 def _transcript_include_speakers(duration_seconds: float | None = None) -> bool:
     """说话人标注总开关（转写设置「转写标注说话人」）。关 = 纪要源与 agent 结果都不带说话人，
     说话人分离精度问题（过切分/碎片簇）即对下游不可见。segments 照常落库，控制台查看不受影响。
-    开时再按时长降级：超过分块阈值（vllm_chunk_threshold_minutes，默认 45min）的录音必然
+    开时再按时长降级：超过分块阈值（vllm_chunk_threshold_minutes，默认 60min）的录音必然
     分块转录，说话人标签是块内独立聚类+重叠对齐的近似值，自动关闭标注；时长未知保持旧行为。"""
     if not bool(current_transcription().get("transcript_include_speakers", True)):
         return False
     if not duration_seconds or float(duration_seconds) <= 0:
         return True
-    threshold_minutes = float(current_transcription().get("vllm_chunk_threshold_minutes") or 45)
+    threshold_minutes = float(
+        current_transcription().get("vllm_chunk_threshold_minutes") or DEFAULT_VLLM_CHUNK_THRESHOLD_MINUTES
+    )
     return float(duration_seconds) <= threshold_minutes * 60
 
 

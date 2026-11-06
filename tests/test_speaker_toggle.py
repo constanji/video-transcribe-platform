@@ -2,7 +2,7 @@
 
 关 = 纪要源去说话人标签（保留时间戳）+ agent 结果 segments 置 None
 （前端回退纯 transcript 文本）；segments 照常落库。
-开 + 录音超过分块阈值（默认 45min）= 同样自动去说话人（分块转录的
+开 + 录音超过分块阈值（默认 60min）= 同样自动去说话人（分块转录的
 说话人标签是块内独立聚类的近似值，对下游不可信）；时长未知保持标注。
 运行：仓库根 `.venv/Scripts/python.exe -m unittest tests.test_speaker_toggle`
 """
@@ -88,18 +88,20 @@ class SpeakerToggleTest(unittest.TestCase):
         self.assertEqual(payload["segments"], SEGMENTS)
 
     # ------------------------------------------------------------------
-    # 时长自动降级：> 分块阈值（默认 45min）= 分块转录，说话人不可信
+    # 时长自动降级：> 分块阈值（默认 60min）= 分块转录，说话人不可信
     # ------------------------------------------------------------------
 
     def test_duration_within_threshold_keeps_speakers(self):
         _set_toggle(True)
-        self.assertTrue(api_main._transcript_include_speakers(45 * 60))  # 阈值边界（含）内仍标注
+        self.assertTrue(api_main._transcript_include_speakers(60 * 60))  # 阈值边界（含）内仍标注
         self.assertTrue(api_main._transcript_include_speakers(10 * 60))
+        # 45–60min 原先会被降级，阈值上调后单次直转仍保留说话人（实测 53min 为 4 人）
+        self.assertTrue(api_main._transcript_include_speakers(53 * 60))
 
     def test_duration_over_threshold_strips_speakers(self):
         _set_toggle(True)
-        self.assertFalse(api_main._transcript_include_speakers(45 * 60 + 1))
-        self.assertFalse(api_main._transcript_include_speakers(53 * 60))
+        self.assertFalse(api_main._transcript_include_speakers(60 * 60 + 1))
+        self.assertFalse(api_main._transcript_include_speakers(66 * 60))
 
     def test_duration_unknown_keeps_speakers(self):
         _set_toggle(True)
@@ -119,7 +121,7 @@ class SpeakerToggleTest(unittest.TestCase):
     def test_summary_source_long_recording_no_speakers(self):
         _set_toggle(True)
         source = api_main._transcript_summary_source(
-            SimpleNamespace(segments_json=SEGMENTS, text="大家好 开始吧", duration_seconds=53 * 60)
+            SimpleNamespace(segments_json=SEGMENTS, text="大家好 开始吧", duration_seconds=66 * 60)
         )
         self.assertEqual(source, "[00:00] 大家好\n[01:05] 开始吧")
 
@@ -132,7 +134,7 @@ class SpeakerToggleTest(unittest.TestCase):
 
     def test_agent_payload_long_recording_segments_stripped(self):
         _set_toggle(True)
-        transcript = SimpleNamespace(text="大家好 开始吧", segments_json=SEGMENTS, duration_seconds=53 * 60)
+        transcript = SimpleNamespace(text="大家好 开始吧", segments_json=SEGMENTS, duration_seconds=66 * 60)
         from apps.api.main import SessionLocal
 
         with (
@@ -148,11 +150,11 @@ class SpeakerToggleTest(unittest.TestCase):
         from apps.api.main import SessionLocal, VideoAsset
 
         with SessionLocal() as session:
-            video = VideoAsset(source_url="x", normalized_url="x", duration_seconds=3600)
+            video = VideoAsset(source_url="x", normalized_url="x", duration_seconds=3900)  # 65min，超阈值
             session.add(video)
             session.commit()
             transcript = SimpleNamespace(segments_json=SEGMENTS, video_asset_id=video.id)  # 自身无时长
-            self.assertEqual(api_main._transcript_duration_seconds(session, transcript), 3600.0)
+            self.assertEqual(api_main._transcript_duration_seconds(session, transcript), 3900.0)
             self.assertFalse(api_main._transcript_include_speakers(
                 api_main._transcript_duration_seconds(session, transcript)
             ))

@@ -444,7 +444,7 @@ def _agent_result_payload(session: Session, meeting, include_segments: bool = Tr
 
     include_speakers 关闭（转写设置）时 segments 一律返回 None——前端按
     纯 transcript 文本组装（与旧行为一致），说话人精度问题对下游不可见；
-    开关打开但录音超过分块阈值（默认 45min，必然分块转录、说话人标签为
+    开关打开但录音超过分块阈值（默认 60min，必然分块转录、说话人标签为
     块内独立聚类的近似对齐）同样返回 None；segments 仍落库，控制台查看不受影响。
     """
     from .main import (
