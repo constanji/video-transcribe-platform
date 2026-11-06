@@ -9,10 +9,16 @@ export function meetingWsUrl(meetingId: string) {
   return `${wsBase}/api/v1/meetings/${meetingId}/live${query}`;
 }
 
-export function listMeetings(q?: string) {
+export function listMeetings(q?: string, source?: 'agent' | 'web', userId?: string) {
+  const params = new URLSearchParams();
   const keyword = q?.trim();
-  const query = keyword ? `?q=${encodeURIComponent(keyword)}` : '';
-  return api<MeetingHistoryItem[]>(`/api/v1/meetings${query}`);
+  if (keyword) params.set('q', keyword);
+  // 历史任务子页：web = 控制台录音/导入，agent = Agent 平台发起的转写
+  if (source) params.set('source', source);
+  // admin 专用：按归属用户筛选
+  if (userId) params.set('user_id', userId);
+  const query = params.toString();
+  return api<MeetingHistoryItem[]>(`/api/v1/meetings${query ? `?${query}` : ''}`);
 }
 
 export function createMeeting(body: { title?: string; mode: 'live' | 'recording'; language: string; audio_source: string; hotwords?: string }) {

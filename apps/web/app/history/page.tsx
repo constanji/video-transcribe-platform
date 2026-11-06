@@ -9,13 +9,15 @@ import Toast from '../../components/Toast';
 import TopBar from '../../components/TopBar';
 import { listMeetings } from '../../lib/meeting-api';
 import { api } from '../../lib/api';
+import { getStoredUser, type AuthUser } from '../../lib/auth';
 import { isImageRecord } from '../../lib/media-kind';
 import type { MeetingHistoryItem, Platform, Template, VideoAsset } from '../../lib/types';
 import AppSelect from '../../components/AppSelect';
 
 export default function HistoryPage() {
   // 初始值必须 SSR 安全（window 在服务端预渲染时不存在）；URL 参数在挂载后读取。
-  const [tab, setTab] = useState<'video' | 'meeting'>('video');
+  // video = 通用解析；meeting = 控制台会议纪要；agent = Agent 平台发起的转写。
+  const [tab, setTab] = useState<'video' | 'meeting' | 'agent'>('video');
   const [items, setItems] = useState<VideoAsset[]>([]);
   const [meetings, setMeetings] = useState<MeetingHistoryItem[]>([]);
   const [selectedMeeting, setSelectedMeeting] = useState<MeetingHistoryItem>();
@@ -29,8 +31,12 @@ export default function HistoryPage() {
   const [view, setView] = useState<'all' | 'video' | 'summary'>('all');
   const [media, setMedia] = useState<'all' | 'video' | 'image'>('all');
   const [meetingQuery, setMeetingQuery] = useState('');
+  // admin 专属：按归属用户筛选会议历史（普通用户恒看自己的，不展示该筛选器）
+  const [ownerFilter, setOwnerFilter] = useState('');
+  const [users, setUsers] = useState<AuthUser[]>([]);
   const [deletingId, setDeletingId] = useState<string | null>(null);
   const [toast, setToast] = useState('');
+  const isAdmin = getStoredUser()?.role === 'admin';
 
   async function load() {
     const params = new URLSearchParams();
@@ -50,8 +56,12 @@ export default function HistoryPage() {
     }
   }
 
-  async function loadMeetings(query = '') {
-    const data = await listMeetings(query).catch(() => []);
+  async function loadMeetings(
+    query = '',
+    source: 'agent' | 'web' = tab === 'agent' ? 'agent' : 'web',
+    owner = ownerFilter,
+  ) {
+    const data = await listMeetings(query, source, owner || undefined).catch(() => []);
     setMeetings(data);
     if (data.length > 0) {
       // 支持 /history?tab=meeting&meeting=<id> 深链：主页会议卡片点击后直达该会议详情。
@@ -66,31 +76,43 @@ export default function HistoryPage() {
   }
 
   useEffect(() => {
-    // ?tab=meeting 深链：hydration 完成后再切 tab，避免 SSR/客户端首帧不一致。
+    // ?tab=meeting / ?tab=agent 深链：hydration 完成后再切 tab，避免 SSR/客户端首帧不一致。
     const params = new URLSearchParams(window.location.search);
-    if (params.get('tab') === 'meeting') setTab('meeting');
+    const wantedTab = params.get('tab');
+    if (wantedTab === 'meeting' || wantedTab === 'agent') setTab(wantedTab);
     if (params.get('media') === 'video' || params.get('media') === 'image') setMedia(params.get('media') as 'video' | 'image');
     api<Platform[]>('/api/platforms').then(setPlatforms).catch(() => []);
     api<Template[]>('/api/templates').then(setTemplates).catch(() => []);
+    // admin 才能在历史任务里按用户筛选；普通用户拿这个接口会 403，直接跳过。
+    if (isAdmin) api<AuthUser[]>('/api/admin/users').then(setUsers).catch(() => []);
     load().catch(() => setItems([]));
     loadMeetings();
   }, []);
 
+  // 轮询/检索回调里读最新筛选条件，避免闭包捕获旧值。
   const meetingQueryRef = useRef('');
+  const ownerFilterRef = useRef('');
   useEffect(() => {
-    if (tab !== 'meeting') return;
-    // 轮询带上当前检索词，避免定时刷新覆盖搜索结果。
-    const timer = window.setInterval(() => void loadMeetings(meetingQueryRef.current), 15000);
+    if (tab === 'video') return;
+    // 轮询带上当前检索词与用户筛选，避免定时刷新覆盖搜索结果。
+    const timer = window.setInterval(
+      () => void loadMeetings(meetingQueryRef.current, tab === 'agent' ? 'agent' : 'web', ownerFilterRef.current),
+      15000,
+    );
     return () => window.clearInterval(timer);
   }, [tab]);
 
   useEffect(() => {
-    if (tab !== 'meeting') return;
+    if (tab === 'video') return;
     meetingQueryRef.current = meetingQuery;
-    const timer = window.setTimeout(() => void loadMeetings(meetingQuery), 250);
+    ownerFilterRef.current = ownerFilter;
+    const timer = window.setTimeout(
+      () => void loadMeetings(meetingQuery, tab === 'agent' ? 'agent' : 'web', ownerFilter),
+      250,
+    );
     return () => window.clearTimeout(timer);
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [meetingQuery, tab]);
+  }, [meetingQuery, tab, ownerFilter]);
 
   const selectedJobRunning = Boolean(selected?.jobs?.some((job) => !['completed', 'failed', 'cancelled'].includes(job.status)));
   useEffect(() => {
@@ -151,14 +173,14 @@ export default function HistoryPage() {
         <div>
           <span className="eyebrow">HISTORY</span>
           <h1>历史任务</h1>
-          <p>按时间查看通用解析与会议纪要任务。</p>
+          <p>按时间查看通用解析、会议纪要与 Agent 平台转录任务。</p>
         </div>
       </div>
       <div className="history-filters">
         <div className="view-switch">
-          {(['video', 'meeting'] as const).map((id) => (
+          {(['video', 'meeting', 'agent'] as const).map((id) => (
             <button type="button" key={id} className={tab === id ? 'active' : ''} onClick={() => setTab(id)}>
-              {id === 'video' ? '通用解析' : '会议纪要'}
+              {id === 'video' ? '通用解析' : id === 'meeting' ? '会议纪要' : 'Agent 平台'}
             </button>
           ))}
         </div>
@@ -182,13 +204,21 @@ export default function HistoryPage() {
             <button type="button" className="outline-button" onClick={() => load()}>筛选</button>
           </>
         )}
-        {tab === 'meeting' && (
+        {tab !== 'video' && (
           <input
             className="search-input"
             value={meetingQuery}
             onChange={(e) => setMeetingQuery(e.target.value)}
             placeholder="搜索标题、转录内容或纪要内容"
-            aria-label="搜索会议"
+            aria-label={tab === 'agent' ? '搜索 Agent 转录' : '搜索会议'}
+          />
+        )}
+        {tab !== 'video' && isAdmin && (
+          <AppSelect
+            ariaLabel="按用户筛选"
+            value={ownerFilter}
+            onChange={setOwnerFilter}
+            options={[{ value: '', label: '全部用户' }, ...users.map((item) => ({ value: item.id, label: item.display_name || item.username }))]}
           />
         )}
       </div>
@@ -199,9 +229,11 @@ export default function HistoryPage() {
             <HistoryTimeline items={filtered} platforms={platforms} selectedId={selected?.id} deletingId={deletingId} onSelect={select} emptyText={media === 'image' ? '还没有图片解析记录' : media === 'video' ? '还没有视频解析记录' : undefined} />
           ) : (
             <MeetingHistoryList
+              key={tab}
               items={meetings}
               selectedId={selectedMeeting?.id}
               onSelect={(item) => setSelectedMeeting(item)}
+              emptyText={tab === 'agent' ? '还没有 Agent 平台转录记录' : undefined}
             />
           )}
         </section>
@@ -240,6 +272,8 @@ export default function HistoryPage() {
             <MeetingHistoryDetail
               meetingId={selectedMeeting?.id}
               templates={templates}
+              badge={tab === 'agent' ? 'Agent 平台' : '会议纪要'}
+              defaultTab={tab === 'agent' ? 'transcript' : 'summary'}
               onToast={(message) => setToast(message)}
               onRenamed={(id, title) => {
                 setMeetings((current) => current.map((item) => item.id === id ? { ...item, title } : item));

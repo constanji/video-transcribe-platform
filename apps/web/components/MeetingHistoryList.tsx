@@ -43,10 +43,12 @@ export default function MeetingHistoryList({
   items,
   selectedId,
   onSelect,
+  emptyText,
 }: {
   items: MeetingHistoryItem[];
   selectedId?: string;
   onSelect: (item: MeetingHistoryItem) => void;
+  emptyText?: string;
 }) {
   const groups = new Map<string, MeetingHistoryItem[]>();
   for (const item of items) {
@@ -57,7 +59,7 @@ export default function MeetingHistoryList({
   if (items.length === 0) {
     return (
       <div className="empty-state">
-        还没有会议纪要记录
+        {emptyText || '还没有会议纪要记录'}
         <a href="/">去创建一个会议 <Icon name="arrow-right" size={13} /></a>
       </div>
     );
@@ -82,7 +84,7 @@ export default function MeetingHistoryList({
               <div className="history-main">
                 <strong className="history-title">{item.title}</strong>
                 <small className="history-meta">
-                  会议纪要 · {MODE_LABEL[item.mode] || item.mode}
+                  {item.source === 'agent' ? 'Agent 平台' : '会议纪要'} · {MODE_LABEL[item.mode] || item.mode}
                   {formatDuration(item.duration_seconds) ? ` · ${formatDuration(item.duration_seconds)}` : ''}
                 </small>
                 <div className="history-tags">
@@ -92,6 +94,7 @@ export default function MeetingHistoryList({
                   </em>
                   <em className={`history-tag ${item.has_transcript ? 'flag-on' : 'flag-off'}`}>{item.has_transcript ? '已转录' : '未转录'}</em>
                   <em className={`history-tag ${item.has_summary ? 'flag-on' : 'flag-off'}`}>{item.has_summary ? '纪要完成' : '纪要未完成'}</em>
+                  {item.user_name && <em className="history-tag">{item.user_name}</em>}
                 </div>
               </div>
             </button>

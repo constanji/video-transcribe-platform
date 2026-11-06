@@ -108,6 +108,9 @@ export type MeetingRecord = {
   status: string;
   language: string;
   audio_source: string;
+  /** agent = Agent 平台发起；editable=false 时面板隐藏改名/重试/生成纪要（只读） */
+  source?: 'agent' | 'web';
+  editable?: boolean;
   video_id?: string | null;
   error_message?: string | null;
   live_segments?: MeetingSegment[];
@@ -126,6 +129,11 @@ export type MeetingHistoryItem = {
   status: string;
   mode: 'live' | 'recording';
   language: string;
+  // 来源：agent = Agent 平台（MCP/API）发起，web = 控制台录音/导入
+  source?: 'agent' | 'web';
+  // 归属人（admin 视角按用户筛选与展示）
+  user_id?: string | null;
+  user_name?: string | null;
   // 会议绑定的视频资产：结果面板（转录+纪要工作室）按它加载数据。
   video_id?: string | null;
   duration_seconds?: number | null;

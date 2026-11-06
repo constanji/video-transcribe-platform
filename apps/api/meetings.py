@@ -481,6 +481,11 @@ def _principal_user(session: Session, kind: str, principal: Any) -> Any | None:
     return None
 
 
+def _owner_label(owner: Any) -> str | None:
+    """归属人显示名：优先昵称，回退登录名。"""
+    return (owner.display_name or owner.username) if owner is not None else None
+
+
 def _meeting_scope(session: Session, auth: tuple[str, Any]) -> list:
     """会议数据隔离：admin 全见；普通用户（含 API Key 归属者）只看自己；anon 过渡期全见。"""
     from .main import Meeting
@@ -500,6 +505,21 @@ def get_owned_meeting(session: Session, auth: tuple[str, Any], meeting_id: str):
     if meeting is None or (user is not None and user.role != "admin" and meeting.user_id != user.id):
         raise HTTPException(404, "会议不存在")
     return meeting
+
+
+def get_readable_meeting(session: Session, auth: tuple[str, Any], meeting_id: str):
+    """读权限：归属者/admin 可见；Agent 来源会议对所有登录用户只读可见
+    （其 user_id 是 API Key 服务账号，按归属过滤会挡住真实使用者）。
+    写操作仍走 get_owned_meeting，越权改/删/重试依旧 404。"""
+    from .main import Meeting
+
+    meeting = session.get(Meeting, meeting_id)
+    if meeting is None:
+        raise HTTPException(404, "会议不存在")
+    user = _principal_user(session, *auth)
+    if user is None or user.role == "admin" or meeting.user_id == user.id or meeting.api_key_id:
+        return meeting
+    raise HTTPException(404, "会议不存在")
 
 
 @router.post("/api/v1/meetings")
@@ -530,10 +550,35 @@ def create_meeting(payload: CreateMeetingRequest, request: Request, session: Ses
 
 
 @router.get("/api/v1/meetings")
-def list_meetings(request: Request, q: str = "", session: Session = Depends(get_db), auth=Depends(meeting_auth)):
-    from .main import Meeting, Summary, Transcript, VideoAsset, _latest_transcript
+def list_meetings(
+    request: Request,
+    q: str = "",
+    source: str = "all",
+    user_id: str = "",
+    session: Session = Depends(get_db),
+    auth=Depends(meeting_auth),
+):
+    from .main import Meeting, Summary, Transcript, User, VideoAsset, _latest_transcript
 
+    source = (source or "all").strip().lower()
+    if source not in {"all", "web", "agent"}:
+        raise HTTPException(400, "source 仅支持 all / web / agent")
+    owner_filter = (user_id or "").strip()
     scope = _meeting_scope(session, auth)
+    if source == "agent":
+        # Agent 来源会议（MCP/REST 转写）的 user_id 是 API Key 归属的服务账号，
+        # 按归属过滤会让真实使用者永远看不见；「Agent 平台」子页对所有登录用户只读共享。
+        user = _principal_user(session, *auth)
+        if user is not None and user.role != "admin":
+            scope = []
+        scope = [*scope, Meeting.api_key_id.is_not(None)]
+    elif source == "web":
+        scope = [*scope, Meeting.api_key_id.is_(None)]
+    # 按用户筛选仅对 admin（或 anon 过渡期）生效；普通用户始终只看自己。
+    if owner_filter:
+        user = _principal_user(session, *auth)
+        if user is None or user.role == "admin":
+            scope = [*scope, Meeting.user_id == owner_filter]
     # 检索：标题 / 转录正文 / 纪要正文（含实时分段），任一命中即返回。
     keyword = (q or "").strip()
     if keyword:
@@ -550,6 +595,12 @@ def list_meetings(request: Request, q: str = "", session: Session = Depends(get_
             ),
         ]
     meetings = session.scalars(select(Meeting).where(*scope).order_by(Meeting.updated_at.desc())).all()
+    # 归属人名字：admin 视角列表与用户筛选需要，一次批量取避免逐行回查。
+    owner_ids = {meeting.user_id for meeting in meetings if meeting.user_id}
+    owners: dict[str, Any] = {}
+    if owner_ids:
+        for row in session.scalars(select(User).where(User.id.in_(owner_ids))):
+            owners[row.id] = row
     items: list[dict[str, Any]] = []
     for meeting in meetings:
         video = session.get(VideoAsset, meeting.video_asset_id) if meeting.video_asset_id else None
@@ -579,6 +630,11 @@ def list_meetings(request: Request, q: str = "", session: Session = Depends(get_
                 "status": meeting.status,
                 "mode": meeting.mode,
                 "language": meeting.language,
+                # 来源标记：api_key_id 非空即 agent（MCP ASR 中间层）发起
+                "source": "agent" if meeting.api_key_id else "web",
+                # 归属人：admin 历史页按用户筛选/展示用
+                "user_id": meeting.user_id,
+                "user_name": _owner_label(owners.get(meeting.user_id or "")),
                 # 会议的结果面板（转录+纪要工作室）直接读 video asset，列表带上 id 免得逐个回查。
                 "video_id": meeting.video_asset_id,
                 "duration_seconds": duration,
@@ -596,8 +652,12 @@ def list_meetings(request: Request, q: str = "", session: Session = Depends(get_
 
 @router.get("/api/v1/meetings/{meeting_id}")
 def get_meeting(meeting_id: str, request: Request, session: Session = Depends(get_db), auth=Depends(meeting_auth)):
-    meeting = get_owned_meeting(session, auth, meeting_id)
-    return meeting_dict(session, meeting)
+    meeting = get_readable_meeting(session, auth, meeting_id)
+    payload = meeting_dict(session, meeting)
+    # 面板据此隐藏重命名/重试/生成纪要：Agent 来源的会议对非归属者只读。
+    user = _principal_user(session, *auth)
+    payload["editable"] = user is None or user.role == "admin" or meeting.user_id == user.id
+    return payload
 
 
 @router.patch("/api/v1/meetings/{meeting_id}")

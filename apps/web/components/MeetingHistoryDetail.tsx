@@ -32,16 +32,22 @@ function formatDuration(seconds?: number | null) {
 export default function MeetingHistoryDetail({
   meetingId,
   templates,
+  badge = '会议纪要',
+  defaultTab = 'summary',
   onToast,
   onRenamed,
 }: {
   meetingId?: string;
   templates: Template[];
+  /** 详情徽标：会议纪要 / Agent 平台 */
+  badge?: string;
+  /** 首屏页签：Agent 转录默认直接看转录 */
+  defaultTab?: 'summary' | 'transcript';
   onToast: (message: string, kind?: 'success' | 'error') => void;
   onRenamed?: (id: string, title: string) => void;
 }) {
   const [meeting, setMeeting] = useState<MeetingRecord>();
-  const [tab, setTab] = useState<'summary' | 'transcript'>('summary');
+  const [tab, setTab] = useState<'summary' | 'transcript'>(defaultTab);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
   const [editingTitle, setEditingTitle] = useState(false);
@@ -56,6 +62,7 @@ export default function MeetingHistoryDetail({
     setMeeting(undefined);
     setError('');
     setEditingTitle(false);
+    setTab(defaultTab);
     let cancelled = false;
     const load = () => getMeeting(meetingId)
       .then((data) => {
@@ -78,7 +85,7 @@ export default function MeetingHistoryDetail({
       cancelled = true;
       window.clearInterval(timer);
     };
-  }, [meetingId]);
+  }, [meetingId, defaultTab]);
 
   if (!meetingId) return <div className="empty-state">选择左侧会议查看详情</div>;
   if (error) return <div className="empty-state">{error}</div>;
@@ -86,6 +93,8 @@ export default function MeetingHistoryDetail({
 
   const summary = meeting.summary ? [meeting.summary] : [];
   const transcript = meeting.transcript && meeting.transcript.text?.trim() ? meeting.transcript : undefined;
+  // Agent 来源会议对非归属者只读：隐藏改名/重试/生成纪要入口（后端写接口仍按归属校验）。
+  const editable = meeting.editable !== false;
 
   async function retryFinal() {
     if (!meetingId || busy) return;
@@ -149,7 +158,7 @@ export default function MeetingHistoryDetail({
           <span>◈</span>
         </div>
         <div>
-          <span className="platform-badge">会议纪要</span>
+          <span className="platform-badge">{badge}</span>
           {editingTitle ? (
             <input
               className="meeting-title-input detail-title-input"
@@ -167,16 +176,18 @@ export default function MeetingHistoryDetail({
           ) : (
             <h2 className="detail-title">
               {meeting.title}
-              <button
-                type="button"
-                className="title-edit-btn detail-title-edit"
-                aria-label={`重命名会议「${meeting.title}」`}
-                title="重命名"
-                onClick={() => {
-                  setTitleDraft(meeting.title);
-                  setEditingTitle(true);
-                }}
-              >✎</button>
+              {editable && (
+                <button
+                  type="button"
+                  className="title-edit-btn detail-title-edit"
+                  aria-label={`重命名会议「${meeting.title}」`}
+                  title="重命名"
+                  onClick={() => {
+                    setTitleDraft(meeting.title);
+                    setEditingTitle(true);
+                  }}
+                >✎</button>
+              )}
             </h2>
           )}
           <p>
@@ -186,18 +197,18 @@ export default function MeetingHistoryDetail({
           </p>
           {meeting.error_message && <p className="inline-error">{meeting.error_message}</p>}
           <div className="detail-actions">
-            {(meeting.status === 'failed' || !transcript) && (
+            {editable && (meeting.status === 'failed' || !transcript) && (
               <button type="button" className="outline-button" disabled={busy || meeting.status === 'processing'} onClick={retryFinal}>
                 {meeting.status === 'processing' ? '转录中…' : '重试终稿转录'}
               </button>
             )}
-          {transcript && (
+          {editable && transcript && (
             <button type="button" className="primary-button" disabled={busy || meeting.status === 'summarizing'} onClick={generateSummary}>
               {meeting.status === 'summarizing' ? '纪要生成中…' : meeting.summary ? '重新生成纪要' : '生成纪要'}
             </button>
           )}
         </div>
-        {transcript && <BusinessContextInput storageKey={meetingId} onToast={onToast} />}
+        {editable && transcript && <BusinessContextInput storageKey={meetingId} onToast={onToast} />}
       </div>
       </div>
       <div className="detail-tabs">
