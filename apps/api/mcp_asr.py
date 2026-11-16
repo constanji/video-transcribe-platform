@@ -516,42 +516,45 @@ def get_context(session_key: str | None = None, owner: str | None = None, list_s
 
     with SessionLocal() as session:
         _, owner_user = _key_principal(session)
-        fallback = owner_user.id if owner_user else CTX_ANON_SCOPE
-        user_scope = _scope_token(owner, fallback)
-        if list_scenes:
-            rows = session.scalars(
-                select(BusinessContext)
-                .where(
-                    BusinessContext.user_id == user_scope,
-                    BusinessContext.session_key.like(f"{CTX_SCENE_PREFIX}%"),
-                )
-                .order_by(BusinessContext.updated_at.desc())
-            ).all()
-            return {
-                "scenes": [
-                    {
-                        "scene": row.session_key.removeprefix(CTX_SCENE_PREFIX),
-                        "summary": (row.content or "")[:200],
-                        "hotwords": row.hotwords,
-                        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-                    }
-                    for row in rows
-                ]
-            }
-        key = _scope_token(session_key, "")[:CTX_KEY_MAX]
-        row = _find_context_row(session, user_scope, key) if key else None
-        scope = None
-        if row is not None:
-            scope = "session"
-        else:
-            row = _find_context_row(session, user_scope, CTX_USER_SCOPE)
-            scope = "user" if row is not None else None
+        if not (owner or "").strip():
+            # 与 save_context 同口径：owner 省略时 fallback 到 API Key 本地用户会读到
+            # 孤儿归属域（清单恒为空），必须显式报错而不是返回空清单让模型误判。
+            raise ToolError("owner 不能为空：请传指令中给出的归属标识（格式 {tenantId}:{userId}）")
+    user_scope = _scope_token(owner, CTX_ANON_SCOPE)
+    if list_scenes:
+        rows = session.scalars(
+            select(BusinessContext)
+            .where(
+                BusinessContext.user_id == user_scope,
+                BusinessContext.session_key.like(f"{CTX_SCENE_PREFIX}%"),
+            )
+            .order_by(BusinessContext.updated_at.desc())
+        ).all()
         return {
-            "content": row.content if row else None,
-            "hotwords": row.hotwords if row else None,
-            "source": row.source if row else None,
-            "scope": scope,
+            "scenes": [
+                {
+                    "scene": row.session_key.removeprefix(CTX_SCENE_PREFIX),
+                    "summary": (row.content or "")[:200],
+                    "hotwords": row.hotwords,
+                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                }
+                for row in rows
+            ]
         }
+    key = _scope_token(session_key, "")[:CTX_KEY_MAX]
+    row = _find_context_row(session, user_scope, key) if key else None
+    scope = None
+    if row is not None:
+        scope = "session"
+    else:
+        row = _find_context_row(session, user_scope, CTX_USER_SCOPE)
+        scope = "user" if row is not None else None
+    return {
+        "content": row.content if row else None,
+        "hotwords": row.hotwords if row else None,
+        "source": row.source if row else None,
+        "scope": scope,
+    }
 
 
 @mcp.tool
@@ -595,8 +598,12 @@ def save_context(
     key = _scope_token(session_key, "")[:CTX_KEY_MAX]
     with SessionLocal() as session:
         _, owner_user = _key_principal(session)
-    fallback = owner_user.id if owner_user else CTX_ANON_SCOPE
-    user_scope = _scope_token(owner, fallback)
+    if not (owner or "").strip():
+        # owner 省略时绝不能静默回落到 API Key 的本地用户 id——平台归属域是
+        # {tenantId}:{userId}，两者不同源；回落会把场景档案/热词写进永远读不到的
+        # 孤儿归属域（2026-11-05/11-16 两次事故）。缺 owner 直接报错让模型向用户说明。
+        raise ToolError("owner 不能为空：请传指令中给出的归属标识（格式 {tenantId}:{userId}），否则业务背景会写到错误归属域")
+    user_scope = _scope_token(owner, CTX_ANON_SCOPE)
     scopes: list[str] = []
     try:
         if scene_key is not None:
