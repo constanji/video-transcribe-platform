@@ -38,6 +38,8 @@ services:
       # vLLM 掉线自动回退 moss。本机开发可不配。
       VLLM_ASR_URL: ${VLLM_ASR_URL:-}
       ASR_BACKEND: ${ASR_BACKEND:-auto}
+      # MCP owner 兜底：owner 省略/格式不对时回落到此归属域（apps/api/mcp_asr.py）
+      DEFAULT_OWNER_SCOPE: ${DEFAULT_OWNER_SCOPE:-}
       STORAGE_ROOT: /data
       # Tell MOSS where the shared media volume is mounted inside its container.
       MOSS_MEDIA_ROOT: /data
