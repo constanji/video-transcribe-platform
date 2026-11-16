@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import contextlib
 import os
+import re
 import secrets
 import threading
 import time
@@ -127,6 +128,32 @@ def _key_principal(session: Session) -> tuple[Any | None, Any | None]:
 def _key_owner(session: Session):
     """兼容辅助：只取归属用户。"""
     return _key_principal(session)[1]
+
+
+# 平台归属域固定格式 {tenantId}:{userId}（与 Java OwnerScope.current() /
+# 前端 ownerScope() 字节级同源）。模型偶尔会自创归属标识（如
+# default:{sessionId}），一律不采纳——回落 DEFAULT_OWNER_SCOPE。
+_PLATFORM_SCOPE_RE = re.compile(r"^\d+:\d+$")
+
+
+def _resolve_owner_scope(owner: str | None) -> str:
+    """把工具入参 owner 解析成可信归属域。
+
+    - 合法格式（{tenantId}:{userId}）：原样采信。
+    - 省略/格式不对：回落 deploy.env 的 DEFAULT_OWNER_SCOPE（单平台部署的
+      平台归属域兜底）；未配置该 env 才报错。
+    绝不回落到 API Key 的本地用户 id——那是与平台归属域不同源的孤儿域
+    （2026-11-05/11-16 三次事故根因）。
+    """
+    owner = (owner or "").strip()
+    if _PLATFORM_SCOPE_RE.match(owner):
+        return owner
+    fallback = (os.environ.get("DEFAULT_OWNER_SCOPE") or "").strip()
+    if fallback:
+        return fallback
+    if not owner:
+        raise ToolError("owner 不能为空：请传归属标识（格式 {tenantId}:{userId}），或联系管理员配置 DEFAULT_OWNER_SCOPE")
+    raise ToolError(f"owner 格式不正确（应为 {{tenantId}}:{{userId}}）：{owner[:60]}")
 
 
 def _get_agent_meeting(session: Session, task_id: str):
@@ -515,12 +542,8 @@ def get_context(session_key: str | None = None, owner: str | None = None, list_s
     )
 
     with SessionLocal() as session:
-        _, owner_user = _key_principal(session)
-        if not (owner or "").strip():
-            # 与 save_context 同口径：owner 省略时 fallback 到 API Key 本地用户会读到
-            # 孤儿归属域（清单恒为空），必须显式报错而不是返回空清单让模型误判。
-            raise ToolError("owner 不能为空：请传指令中给出的归属标识（格式 {tenantId}:{userId}）")
-    user_scope = _scope_token(owner, CTX_ANON_SCOPE)
+        _key_principal(session)
+    user_scope = _resolve_owner_scope(owner)
     if list_scenes:
         rows = session.scalars(
             select(BusinessContext)
@@ -597,13 +620,8 @@ def save_context(
         raise ToolError(str(exc)) from exc
     key = _scope_token(session_key, "")[:CTX_KEY_MAX]
     with SessionLocal() as session:
-        _, owner_user = _key_principal(session)
-    if not (owner or "").strip():
-        # owner 省略时绝不能静默回落到 API Key 的本地用户 id——平台归属域是
-        # {tenantId}:{userId}，两者不同源；回落会把场景档案/热词写进永远读不到的
-        # 孤儿归属域（2026-11-05/11-16 两次事故）。缺 owner 直接报错让模型向用户说明。
-        raise ToolError("owner 不能为空：请传指令中给出的归属标识（格式 {tenantId}:{userId}），否则业务背景会写到错误归属域")
-    user_scope = _scope_token(owner, CTX_ANON_SCOPE)
+        _key_principal(session)
+    user_scope = _resolve_owner_scope(owner)
     scopes: list[str] = []
     try:
         if scene_key is not None:
