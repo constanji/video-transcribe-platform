@@ -158,6 +158,121 @@ class SceneContextToolsTest(unittest.TestCase):
         self.assertEqual(snaps[0].hotwords, "热词A")
         self.assertEqual(snaps[0].replaced_by, "model")
 
+
+class TenantShareTest(unittest.TestCase):
+    """租户共享：读取回退链（会话→个人→租户）、share publish/unpublish、REST scenes/scene。"""
+
+    OWNER = "999:111"          # 平台归属域（含租户段）
+    TENANT_SCOPE = "999:__tenant__"
+
+    @classmethod
+    def setUpClass(cls):
+        from apps.api.main import ApiKey  # noqa: F401  触发建表
+
+    def setUp(self):
+        from apps.api.main import BusinessContext, SessionLocal
+
+        self.SessionLocal = SessionLocal
+        self.BusinessContext = BusinessContext
+        with SessionLocal() as session:
+            session.query(BusinessContext).filter(
+                BusinessContext.user_id.in_([self.OWNER, self.TENANT_SCOPE])
+            ).delete()
+            session.commit()
+
+    def _seed(self, user_id, session_key, content, hotwords=None, source="user"):
+        from apps.api.main import BusinessContext
+
+        with self.SessionLocal() as session:
+            session.add(BusinessContext(user_id=user_id, session_key=session_key, content=content, hotwords=hotwords, source=source))
+            session.commit()
+
+    def _principal(self, _session):
+        return None, SimpleNamespace(id=self.OWNER, role="user")
+
+    def _mc(self, session, kind="api_key"):
+        # api_key + owner 透传（模拟 32 Java 代理），owner=OWNER
+        return session, kind, SimpleNamespace(id="svc", role="user")
+
+    def test_tenant_scope_of(self):
+        from apps.api.meetings import tenant_scope_of
+
+        self.assertEqual(tenant_scope_of("999:111"), self.TENANT_SCOPE)
+        self.assertIsNone(tenant_scope_of("local-uuid"))
+        self.assertIsNone(tenant_scope_of("__anon__"))
+
+    def test_mcp_get_context_falls_back_to_tenant(self):
+        self._seed(self.TENANT_SCOPE, "__user__", "租户共享默认背景", "租户热词")
+        with patch.object(mcp_asr, "_key_principal", _fake_principal):
+            get = _tool(getattr(mcp_asr.get_context, "fn", mcp_asr.get_context))
+            # 个人与场景全 miss → 租户默认
+            got = get(owner=self.OWNER)
+            self.assertEqual(got["content"], "租户共享默认背景")
+            self.assertEqual(got["scope"], "tenant")
+            # 个人场景 miss → 租户共享同名场景
+            self._seed(self.TENANT_SCOPE, "scene:共享例会", "租户共享场景档案")
+            got = get(session_key="scene:共享例会", owner=self.OWNER)
+            self.assertEqual(got["content"], "租户共享场景档案")
+            self.assertEqual(got["scope"], "tenant")
+            # 个人优先于租户
+            self._seed(self.OWNER, "scene:共享例会", "个人版本")
+            got = get(session_key="scene:共享例会", owner=self.OWNER)
+            self.assertEqual(got["content"], "个人版本")
+            self.assertEqual(got["scope"], "session")
+
+    def test_mcp_list_scenes_includes_tenant(self):
+        self._seed(self.OWNER, "scene:个人场景", "a")
+        self._seed(self.TENANT_SCOPE, "scene:共享场景", "b")
+        with patch.object(mcp_asr, "_key_principal", _fake_principal):
+            listed = _tool(getattr(mcp_asr.get_context, "fn", mcp_asr.get_context))(list_scenes=True, owner=self.OWNER)
+        by_name = {i["scene"]: i for i in listed["scenes"]}
+        self.assertEqual(by_name["个人场景"]["scope"], "user")
+        self.assertEqual(by_name["共享场景"]["scope"], "tenant")
+
+    def test_rest_scenes_and_share_publish_unpublish(self):
+        from apps.api.main import ApiKey, app
+        from apps.api.meetings import hash_api_key
+        from fastapi.testclient import TestClient
+
+        # meeting_auth 要求有效 ApiKey：预置一把测试密钥
+        raw_key = "test-share-key-0001"
+        with self.SessionLocal() as session:
+            session.add(ApiKey(name="t", prefix=raw_key[:8], hashed=hash_api_key(raw_key), revoked=False))
+            session.commit()
+
+        self._seed(self.OWNER, "scene:待共享", "个人档案正文", "个人热词")
+        client = TestClient(app)
+        headers = {"X-API-Key": raw_key, "X-Owner-Id": self.OWNER}
+        # publish：个人 → 租户快照复制
+        r = client.post(
+            "/api/v1/recording-context/share",
+            headers=headers,
+            json={"scene": "待共享", "action": "publish"},
+        )
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertTrue(r.json()["shared"])
+        r = client.get("/api/v1/recording-context/scene", headers=headers, params={"name": "待共享"})
+        self.assertEqual(r.status_code, 200)
+        self.assertEqual(r.json()["scope"], "user")
+        # 租户域下能看到（用租户内另一用户模拟）
+        headers_b = {"X-API-Key": raw_key, "X-Owner-Id": "999:222"}
+        r = client.get("/api/v1/recording-context/scene", headers=headers_b, params={"name": "待共享"})
+        self.assertEqual(r.status_code, 200, r.text)
+        self.assertEqual(r.json()["content"], "个人档案正文")
+        self.assertEqual(r.json()["scope"], "tenant")
+        r = client.get("/api/v1/recording-context/scenes", headers=headers_b)
+        scenes = {s["scene"]: s for s in r.json()["scenes"]}
+        self.assertEqual(scenes["待共享"]["scope"], "tenant")
+        # unpublish：撤下租户行
+        r = client.post(
+            "/api/v1/recording-context/share",
+            headers=headers,
+            json={"scene": "待共享", "action": "unpublish"},
+        )
+        self.assertEqual(r.status_code, 200)
+        r = client.get("/api/v1/recording-context/scene", headers=headers_b, params={"name": "待共享"})
+        self.assertEqual(r.status_code, 404)
+
     def test_list_scenes_returns_only_scene_rows(self):
         save = _tool(getattr(mcp_asr.save_context, "fn", mcp_asr.save_context))
         with patch.object(mcp_asr, "_key_principal", _fake_principal):

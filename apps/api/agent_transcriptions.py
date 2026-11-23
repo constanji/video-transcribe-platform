@@ -31,6 +31,7 @@ from .meetings import (
     get_db,
     meeting_auth,
     normalize_hotwords,
+    tenant_scope_of,
 )
 
 router = APIRouter()
@@ -61,10 +62,16 @@ def _resolve_hotwords(session: Session, kind: str, principal: Any, payload: Agen
     if payload.hotwords is not None:
         return normalize_hotwords(payload.hotwords)
     user_scope = _resolve_user_scope(session, kind, principal, payload.owner)
+    tenant_scope = tenant_scope_of(user_scope)
     key = _scope_token(payload.session_key, "")[:CTX_KEY_MAX]
     row = _find_context(session, user_scope, key) if key else None
+    if row is None and tenant_scope and key:
+        # 个人场景/会话miss → 租户共享同名键（租户共享热词对该租户所有转写生效）
+        row = _find_context(session, tenant_scope, key)
     if row is None:
         row = _find_context(session, user_scope, CTX_USER_SCOPE)
+    if row is None and tenant_scope:
+        row = _find_context(session, tenant_scope, CTX_USER_SCOPE)
     return row.hotwords if row else None
 
 

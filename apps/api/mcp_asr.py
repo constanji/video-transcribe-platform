@@ -539,39 +539,54 @@ def get_context(session_key: str | None = None, owner: str | None = None, list_s
         CTX_SCENE_PREFIX,
         CTX_USER_SCOPE,
         _scope_token,
+        tenant_scope_of,
     )
 
     with SessionLocal() as session:
         _key_principal(session)
     user_scope = _resolve_owner_scope(owner)
+    tenant_scope = tenant_scope_of(user_scope)
     if list_scenes:
-        rows = session.scalars(
-            select(BusinessContext)
-            .where(
-                BusinessContext.user_id == user_scope,
-                BusinessContext.session_key.like(f"{CTX_SCENE_PREFIX}%"),
-            )
-            .order_by(BusinessContext.updated_at.desc())
-        ).all()
-        return {
-            "scenes": [
-                {
-                    "scene": row.session_key.removeprefix(CTX_SCENE_PREFIX),
-                    "summary": (row.content or "")[:200],
-                    "hotwords": row.hotwords,
-                    "updated_at": row.updated_at.isoformat() if row.updated_at else None,
-                }
-                for row in rows
-            ]
-        }
+        # 个人场景 + 租户共享场景都进清单（个人优先展示在前），模型匹配场景时可命中租户共享档案
+        items: list[dict[str, Any]] = []
+        for scope_label, scope in (("user", user_scope), ("tenant", tenant_scope)):
+            if not scope:
+                continue
+            rows = session.scalars(
+                select(BusinessContext)
+                .where(
+                    BusinessContext.user_id == scope,
+                    BusinessContext.session_key.like(f"{CTX_SCENE_PREFIX}%"),
+                )
+                .order_by(BusinessContext.updated_at.desc())
+            ).all()
+            for row in rows:
+                items.append(
+                    {
+                        "scene": row.session_key.removeprefix(CTX_SCENE_PREFIX),
+                        "summary": (row.content or "")[:200],
+                        "hotwords": row.hotwords,
+                        "scope": scope_label,
+                        "updated_at": row.updated_at.isoformat() if row.updated_at else None,
+                    }
+                )
+        return {"scenes": items}
     key = _scope_token(session_key, "")[:CTX_KEY_MAX]
     row = _find_context_row(session, user_scope, key) if key else None
     scope = None
     if row is not None:
         scope = "session"
-    else:
+    elif tenant_scope and key:
+        # 个人场景/会话miss → 回退租户共享的同名键（租户共享场景档案对所有人生效）
+        row = _find_context_row(session, tenant_scope, key)
+        scope = "tenant" if row is not None else None
+    if row is None:
         row = _find_context_row(session, user_scope, CTX_USER_SCOPE)
         scope = "user" if row is not None else None
+    if row is None and tenant_scope:
+        # 用户级也miss → 回退租户共享默认
+        row = _find_context_row(session, tenant_scope, CTX_USER_SCOPE)
+        scope = "tenant" if row is not None else None
     return {
         "content": row.content if row else None,
         "hotwords": row.hotwords if row else None,

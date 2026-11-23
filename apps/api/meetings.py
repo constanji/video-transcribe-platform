@@ -1077,6 +1077,7 @@ def register_meeting_routes(app) -> None:
 
 CTX_USER_SCOPE = "__user__"    # 用户级长期默认的哨兵（NULL 不参与唯一索引判重，故用哨兵）
 CTX_ANON_SCOPE = "__anon__"    # 未标识归属（本地调试过渡期）
+CTX_TENANT_SCOPE = "__tenant__"  # 租户共享行的 userId 段哨兵：user_id={tenantId}:__tenant__
 CTX_CONTENT_MAX = 20000
 CTX_KEY_MAX = 128
 CTX_SCENE_PREFIX = "scene:"    # 场景档案键命名空间（scene:内部例会 / scene:外部客户会议…）
@@ -1088,6 +1089,17 @@ class ContextConflictError(ValueError):
 
 class ContextStaleError(ValueError):
     """乐观锁不匹配：档案已被他人覆盖，调用方基于的是过期版本。"""
+
+
+def tenant_scope_of(user_scope: str) -> str | None:
+    """{tenantId}:{userId} -> {tenantId}:__tenant__（租户共享归属域）。
+    非平台归属域（无冒号，如 33 本地用户 UUID / __anon__）没有租户段，返回 None。"""
+    if ":" not in (user_scope or ""):
+        return None
+    tenant = user_scope.split(":", 1)[0]
+    if not tenant:
+        return None
+    return f"{tenant}:{CTX_TENANT_SCOPE}"[:128]
 
 
 def scene_scope(name: str) -> str:
@@ -1206,7 +1218,9 @@ class UpsertContextRequest(BaseModel):
     content: str = Field(min_length=1, max_length=CTX_CONTENT_MAX)
     hotwords: str | None = Field(default=None, max_length=500)
     session_key: str | None = Field(default=None, max_length=CTX_KEY_MAX)
+    scene: str | None = Field(default=None, max_length=CTX_SCENE_NAME_MAX)
     # user = 长期默认（session_key 忽略）；session = 会话级快照（必须给 session_key）
+    # scene 传场景名时优先写场景档案（键 scene:{名}），scope 忽略
     scope: str = Field(default="user", pattern="^(user|session)$")
 
 
@@ -1218,17 +1232,25 @@ def get_recording_context(
     session: Session = Depends(get_db),
     auth=Depends(meeting_auth),
 ):
-    """拉取业务背景：user 级 + 会话级各自返回，merged 为生效值（会话级优先，回退用户级，带 scope 标注来源）。"""
+    """拉取业务背景：user 级 + 会话级各自返回，merged 为生效值（会话级优先，回退用户级，再回退租户共享，带 scope 标注来源）。"""
     user_scope = _context_scope_user(session, auth, x_owner_id)
     key = _scope_token(session_key, "")
+    tenant_scope = tenant_scope_of(user_scope)
     user_row = _find_context(session, user_scope, CTX_USER_SCOPE)
+    tenant_row = _find_context(session, tenant_scope, CTX_USER_SCOPE) if tenant_scope else None
     session_row = _find_context(session, user_scope, key) if key else None
-    merged_row = session_row if session_row is not None else user_row
+    merged_row = session_row if session_row is not None else (user_row if user_row is not None else tenant_row)
     merged = _context_dict(merged_row)
     if merged is not None:
-        merged["scope"] = "session" if merged_row is session_row else "user"
+        if merged_row is session_row:
+            merged["scope"] = "session"
+        elif merged_row is user_row:
+            merged["scope"] = "user"
+        else:
+            merged["scope"] = "tenant"
     return {
         "user": _context_dict(user_row),
+        "tenant": _context_dict(tenant_row),
         "session": _context_dict(session_row),
         "merged": merged,
     }
@@ -1246,6 +1268,16 @@ def upsert_recording_context(
     if not content:
         raise HTTPException(400, "content 不能为空")
     user_scope = _context_scope_user(session, auth, x_owner_id)
+    try:
+        scene_key = scene_scope(payload.scene) if payload.scene else None
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    if scene_key is not None:
+        # 场景模式：只写个人归属域下的该场景档案；重新 share 可把新版本再发布到租户
+        try:
+            return upsert_context_row(user_scope, scene_key, content, payload.hotwords, "user")
+        except ContextConflictError as exc:
+            raise HTTPException(409, str(exc)) from exc
     session_key = _scope_token(payload.session_key, "")
     if payload.scope == "session" and not session_key:
         raise HTTPException(400, "scope=session 时必须提供 session_key")
@@ -1307,3 +1339,152 @@ def list_recording_context_history(
             for r in rows
         ]
     }
+
+
+def _context_mutation_scope(session: Session, auth: tuple[str, Any], x_owner_id: str | None) -> str:
+    """归属域解析（同 _context_scope_user），但额外拒绝 33 本地登录用户做租户级操作——
+    租户共享/租户行修改必须经 32 平台代理（ApiKey + X-Owner-Id），由平台校验租户管理员。"""
+    kind, principal = auth
+    if kind == "user" and getattr(principal, "role", "") != "admin" and not x_owner_id:
+        raise HTTPException(403, "租户级操作请通过平台（设置页）进行")
+    return _context_scope_user(session, auth, x_owner_id)
+
+
+@router.get("/api/v1/recording-context/scenes")
+def list_recording_scenes(
+    request: Request,
+    x_owner_id: str | None = Header(default=None, alias="X-Owner-Id"),
+    session: Session = Depends(get_db),
+    auth=Depends(meeting_auth),
+):
+    """列出场景档案：个人行 + 本租户共享行（scope: user|tenant，租户行带 shared_by）。"""
+    from .main import BusinessContext
+
+    user_scope = _context_scope_user(session, auth, x_owner_id)
+    tenant_scope = tenant_scope_of(user_scope)
+    items: list[dict[str, Any]] = []
+    for scope_label, scope in (("user", user_scope), ("tenant", tenant_scope)):
+        if not scope:
+            continue
+        rows = session.scalars(
+            select(BusinessContext)
+            .where(BusinessContext.user_id == scope, BusinessContext.session_key.like(f"{CTX_SCENE_PREFIX}%"))
+            .order_by(BusinessContext.updated_at.desc())
+        ).all()
+        for row in rows:
+            items.append(
+                {
+                    "scene": row.session_key.removeprefix(CTX_SCENE_PREFIX),
+                    "summary": (row.content or "")[:200],
+                    "hotwords": row.hotwords,
+                    "source": row.source,
+                    "scope": scope_label,
+                    "updated_at": row.updated_at.isoformat(),
+                }
+            )
+    return {"scenes": items}
+
+
+@router.get("/api/v1/recording-context/scene")
+def get_recording_scene(
+    request: Request,
+    name: str = Query(max_length=CTX_SCENE_NAME_MAX),
+    x_owner_id: str | None = Header(default=None, alias="X-Owner-Id"),
+    session: Session = Depends(get_db),
+    auth=Depends(meeting_auth),
+):
+    """读单个场景档案全文：个人优先，回退租户共享（带 scope 标注）。"""
+    from .main import BusinessContext
+
+    try:
+        key = scene_scope(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    user_scope = _context_scope_user(session, auth, x_owner_id)
+    tenant_scope = tenant_scope_of(user_scope)
+    row = _find_context(session, user_scope, key)
+    scope_label = "user"
+    if row is None and tenant_scope:
+        row = _find_context(session, tenant_scope, key)
+        scope_label = "tenant"
+    if row is None:
+        raise HTTPException(404, "场景档案不存在")
+    return {
+        "scene": name.strip()[:CTX_SCENE_NAME_MAX],
+        "content": row.content,
+        "hotwords": row.hotwords,
+        "source": row.source,
+        "scope": scope_label,
+        "updated_at": row.updated_at.isoformat(),
+    }
+
+
+@router.delete("/api/v1/recording-context/scene")
+def delete_recording_scene(
+    request: Request,
+    name: str = Query(max_length=CTX_SCENE_NAME_MAX),
+    x_owner_id: str | None = Header(default=None, alias="X-Owner-Id"),
+    session: Session = Depends(get_db),
+    auth=Depends(meeting_auth),
+):
+    """删除个人场景档案（租户共享行请走 share unpublish）。"""
+    from .main import BusinessContext
+
+    try:
+        key = scene_scope(name)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    user_scope = _context_scope_user(session, auth, x_owner_id)
+    row = _find_context(session, user_scope, key)
+    if row is not None:
+        session.delete(row)
+        session.commit()
+    return {"deleted": row is not None}
+
+
+class ShareContextRequest(BaseModel):
+    scene: str | None = Field(default=None, max_length=CTX_SCENE_NAME_MAX)
+    session_key: str | None = Field(default=None, max_length=CTX_KEY_MAX)
+    action: str = Field(pattern="^(publish|unpublish)$")
+
+
+@router.post("/api/v1/recording-context/share")
+def share_recording_context(
+    payload: ShareContextRequest,
+    request: Request,
+    x_owner_id: str | None = Header(default=None, alias="X-Owner-Id"),
+    session: Session = Depends(get_db),
+    auth=Depends(meeting_auth),
+):
+    """把个人业务背景（场景档案或用户级默认）共享给租户 / 取消共享。
+
+    publish = 整份快照复制到 {tenantId}:__tenant__ 同 key 行（source 记 shared_by:原归属域），
+    后续各自编辑互不联动；再次 publish 即以个人当前版本重新发布（覆盖留档照常）。
+    unpublish = 删除租户共享行。仅行的 owner（经平台代理）可操作；33 本地登录用户请走平台设置页。
+    """
+    from .main import BusinessContext
+
+    if payload.scene and payload.session_key:
+        raise HTTPException(400, "scene 与 session_key 二选一")
+    try:
+        key = scene_scope(payload.scene) if payload.scene else (_scope_token(payload.session_key, "") or CTX_USER_SCOPE)
+    except ValueError as exc:
+        raise HTTPException(400, str(exc)) from exc
+    user_scope = _context_mutation_scope(session, auth, x_owner_id)
+    tenant_scope = tenant_scope_of(user_scope)
+    if not tenant_scope:
+        raise HTTPException(400, "当前归属域没有租户段，无法共享")
+    if payload.action == "publish":
+        row = _find_context(session, user_scope, key)
+        if row is None:
+            raise HTTPException(404, "要共享的背景不存在")
+        result = upsert_context_row(tenant_scope, key, row.content, row.hotwords, f"shared_by:{user_scope}")
+        return {"shared": True, "scope": "tenant", "session_key": key, "updated_at": result["updated_at"]}
+    tenant_row = _find_context(session, tenant_scope, key)
+    if tenant_row is not None:
+        # 只有共享方（或平台管理员经代理）能撤下自己租户的共享行
+        if tenant_row.source and not tenant_row.source.startswith(f"shared_by:{user_scope}"):
+            raise HTTPException(403, "该共享行不是当前归属域发布的，无法取消")
+        session.delete(tenant_row)
+        session.commit()
+    return {"shared": False, "scope": "tenant", "session_key": key}
