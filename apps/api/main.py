@@ -35,7 +35,7 @@ from .parsers.ugoira import compose_ugoira
 from .auth import get_current_user, get_current_user_flex, require_admin
 from .mcp_asr import mcp_lifespan, mount_asr_mcp
 from .templates_loader import HOME_DEFAULT_NAMES, find_builtin_template, load_builtin_templates, template_sort_key
-from sqlalchemy import JSON, DateTime, Float, ForeignKey, String, Text, UniqueConstraint, create_engine, func, or_, select, text
+from sqlalchemy import JSON, DateTime, Float, ForeignKey, Index, String, Text, UniqueConstraint, create_engine, func, or_, select, text
 from sqlalchemy.orm import DeclarativeBase, Mapped, Session, mapped_column, relationship, sessionmaker
 
 DATABASE_URL = os.getenv("DATABASE_URL", "sqlite:///./media_platform.db")
@@ -310,6 +310,28 @@ class BusinessContext(Base):
     source: Mapped[str] = mapped_column(String(16), default="user")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
+
+
+class BusinessContextHistory(Base):
+    """业务背景覆盖前的旧版快照：upsert_context_row 每次整档覆盖前落一行。
+
+    场景档案是模型「读→改→写回」维护的自由文本，覆盖事故（如凭截断摘要重建全文）
+    无乐观锁兜底时不可恢复——这里保证任何覆盖都可追溯、可回捞。
+    查询走 (user_id, session_key, created_at)；不设唯一约束，history 本身允许同刻多行。
+    """
+
+    __tablename__ = "business_context_history"
+    __table_args__ = (
+        Index("ix_business_context_history_lookup", "user_id", "session_key", "created_at"),
+    )
+    id: Mapped[str] = mapped_column(String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id: Mapped[str] = mapped_column(String(128))
+    session_key: Mapped[str] = mapped_column(String(128))
+    content: Mapped[str] = mapped_column(Text)
+    hotwords: Mapped[str | None] = mapped_column(Text, nullable=True)
+    source: Mapped[str] = mapped_column(String(16))
+    replaced_by: Mapped[str | None] = mapped_column(String(16), nullable=True)  # 触发覆盖的写入来源 user/model
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
 
 Base.metadata.create_all(engine)

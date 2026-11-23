@@ -576,6 +576,7 @@ def get_context(session_key: str | None = None, owner: str | None = None, list_s
         "content": row.content if row else None,
         "hotwords": row.hotwords if row else None,
         "source": row.source if row else None,
+        "updated_at": row.updated_at.isoformat() if row and row.updated_at else None,
         "scope": scope,
     }
 
@@ -587,15 +588,20 @@ def save_context(
     session_key: str | None = None,
     scene: str | None = None,
     owner: str | None = None,
+    base_updated_at: str | None = None,
 ) -> dict[str, Any]:
     """保存业务背景（含本次修正），供后续会话复用。content 传修正扩充后的完整版本（上限 20000 字）。owner 传指令中给出的归属标识。
+
+    防覆盖规则（必读）：必须先 get_context 读取最新全文，把返回的 updated_at 原样传入
+    base_updated_at；若档案在此期间被别人改过，本调用会报错并要求重读。禁止凭 list_scenes
+    的摘要或记忆重建全文写回——旧版虽有历史留档，但盲写覆盖本身是被禁止的。
 
     落库目标三选一：
     - scene 传场景名（如「内部例会」）：修正只写该场景档案（scene:{名}），不碰用户级默认——
       同名再调即对该场景做修正编辑（读→改→写回完整版本）；会话快照照写（同会话二轮可读）。
     - session_key 传会话键（不传 scene）：同时写会话级快照与用户级长期版本（原语义）。
     - 两者都不传：只写用户级长期版本。
-    hotwords 未传时保留现有值，传空串清空。
+    hotwords 未传时保留现有值，传空串清空。修正只追加新事实，不删除既有条目。
     """
     from .main import SessionLocal
     from .meetings import (
@@ -604,6 +610,7 @@ def save_context(
         CTX_KEY_MAX,
         CTX_USER_SCOPE,
         ContextConflictError,
+        ContextStaleError,
         _scope_token,
         scene_scope,
         upsert_context_row,
@@ -628,14 +635,16 @@ def save_context(
             # 场景模式：写会话快照（若有）+ 场景档案，绝不写用户级——
             # 单场会议的修正不能无差别升级成跨场景长期默认
             if key:
-                upsert_context_row(user_scope, key, text, hotwords, "model")
+                upsert_context_row(user_scope, key, text, hotwords, "model", base_updated_at)
                 scopes.append("session")
-            upsert_context_row(user_scope, scene_key, text, hotwords, "model")
+            upsert_context_row(user_scope, scene_key, text, hotwords, "model", base_updated_at)
             scopes.append("scene")
         else:
             for target in ([key, CTX_USER_SCOPE] if key else [CTX_USER_SCOPE]):
-                upsert_context_row(user_scope, target, text, hotwords, "model")
+                upsert_context_row(user_scope, target, text, hotwords, "model", base_updated_at)
                 scopes.append("session" if target != CTX_USER_SCOPE else "user")
+    except ContextStaleError as exc:
+        raise ToolError(f"写回被拒（乐观锁）：{exc}") from exc
     except ContextConflictError as exc:
         raise ToolError(str(exc)) from exc
     result: dict[str, Any] = {"saved": True, "scopes": scopes}

@@ -1086,6 +1086,10 @@ class ContextConflictError(ValueError):
     """并发写入撞唯一约束且回查无行。"""
 
 
+class ContextStaleError(ValueError):
+    """乐观锁不匹配：档案已被他人覆盖，调用方基于的是过期版本。"""
+
+
 def scene_scope(name: str) -> str:
     """场景档案键：`scene:{名}`。名裁空白、限 40 字；空名抛 ValueError。
     与真实会话快照键（Java 会话 id）天然可区分——会话 id 不会带 scene: 前缀。"""
@@ -1140,21 +1144,51 @@ def _merge_hotwords(row, value: str | None) -> str | None:
     return normalize_hotwords(value)
 
 
-def upsert_context_row(user_scope: str, session_scope: str, content: str, hotwords: str | None, source: str) -> dict[str, Any]:
-    """按 (user_scope, session_scope) 精确 upsert 一行，自带并发兜底：撞唯一约束后回查转更新重试一次。"""
+def upsert_context_row(
+    user_scope: str,
+    session_scope: str,
+    content: str,
+    hotwords: str | None,
+    source: str,
+    base_updated_at: str | None = None,
+) -> dict[str, Any]:
+    """按 (user_scope, session_scope) 精确 upsert 一行，自带并发兜底：撞唯一约束后回查转更新重试一次。
+
+    - base_updated_at（ISO 字符串，可选）：乐观锁。调用方声称基于该 updated_at 的版本做的修改；
+      与库中当前值不一致 → ContextStaleError（档案已被他人覆盖，须重读后再改），不落库不快照。
+    - 覆盖已有内容前，把旧版整行快照进 business_context_history（防截断摘要重建全文这类不可逆覆盖）。
+    """
     from sqlalchemy.exc import IntegrityError
 
-    from .main import BusinessContext, SessionLocal
+    from .main import BusinessContext, BusinessContextHistory, SessionLocal
 
     for _attempt in range(2):
         with SessionLocal() as session:
             row = _find_context(session, user_scope, session_scope)
+            if row is not None and base_updated_at is not None:
+                current = row.updated_at.isoformat() if row.updated_at else None
+                if current != base_updated_at:
+                    raise ContextStaleError(
+                        f"档案已被他人修改（当前 updated_at={current}，你基于的版本是 {base_updated_at}）。"
+                        "请重新 get_context 读取最新全文后再修改，禁止凭旧摘要重建。"
+                    )
             hotwords_final = _merge_hotwords(row, hotwords)
             if row is None:
                 session.add(
                     BusinessContext(user_id=user_scope, session_key=session_scope, content=content, hotwords=hotwords_final, source=source)
                 )
             else:
+                # 覆盖前快照旧版（热词也一并留档，便于整行回捞）
+                session.add(
+                    BusinessContextHistory(
+                        user_id=user_scope,
+                        session_key=session_scope,
+                        content=row.content,
+                        hotwords=row.hotwords,
+                        source=row.source,
+                        replaced_by=source,
+                    )
+                )
                 row.content = content
                 row.hotwords = hotwords_final
                 row.source = source
@@ -1238,3 +1272,38 @@ def delete_recording_context(
         session.delete(row)
         session.commit()
     return {"deleted": row is not None}
+
+
+@router.get("/api/v1/recording-context/history")
+def list_recording_context_history(
+    request: Request,
+    session_key: str | None = Query(default=None, max_length=CTX_KEY_MAX),
+    x_owner_id: str | None = Header(default=None, alias="X-Owner-Id"),
+    limit: int = Query(default=20, ge=1, le=100),
+    session: Session = Depends(get_db),
+    auth=Depends(meeting_auth),
+):
+    """列出业务背景被覆盖前的旧版快照（最新在前）。session_key 不传时含 '__user__' 与场景档案（scene:*）。"""
+    from .main import BusinessContextHistory
+
+    user_scope = _context_scope_user(session, auth, x_owner_id)
+    key = _scope_token(session_key, "")
+    stmt = select(BusinessContextHistory).where(BusinessContextHistory.user_id == user_scope)
+    if key:
+        stmt = stmt.where(BusinessContextHistory.session_key == key)
+    else:
+        stmt = stmt.where(or_(BusinessContextHistory.session_key == CTX_USER_SCOPE, BusinessContextHistory.session_key.like(f"{CTX_SCENE_PREFIX}%")))
+    rows = session.scalars(stmt.order_by(BusinessContextHistory.created_at.desc()).limit(limit)).all()
+    return {
+        "history": [
+            {
+                "session_key": r.session_key,
+                "content": r.content,
+                "hotwords": r.hotwords,
+                "source": r.source,
+                "replaced_by": r.replaced_by,
+                "created_at": r.created_at.isoformat(),
+            }
+            for r in rows
+        ]
+    }

@@ -116,6 +116,48 @@ class SceneContextToolsTest(unittest.TestCase):
             with self.assertRaises(Exception):
                 save(content="x", scene="   ")
 
+    def test_save_stale_base_updated_at_rejected(self):
+        """乐观锁：基于过期 updated_at 写回必须被拒，且不落库不快照。"""
+        from apps.api.main import BusinessContextHistory
+
+        save = _tool(getattr(mcp_asr.save_context, "fn", mcp_asr.save_context))
+        get = _tool(getattr(mcp_asr.get_context, "fn", mcp_asr.get_context))
+        with patch.object(mcp_asr, "_key_principal", _fake_principal):
+            save(content="锁测试 v1", scene="锁场景")
+            stale = "2000-01-01T00:00:00+00:00"
+            with self.assertRaises(Exception):
+                save(content="锁测试 盲写覆盖", scene="锁场景", base_updated_at=stale)
+            # 拒写后档案仍是 v1
+            self.assertEqual(self._rows("scene:锁场景")[0], "锁测试 v1")
+            # 拒写不产生历史快照
+            with self.SessionLocal() as session:
+                n = session.query(BusinessContextHistory).filter_by(user_id=OWNER, session_key="scene:锁场景").count()
+            self.assertEqual(n, 0)
+            # 带真实 updated_at 写回成功；get_context 返回的 updated_at 可直接回传
+            cur = get(session_key=None)
+            ok = save(content="锁测试 v2", scene="锁场景")
+            self.assertEqual(ok["saved"], True)
+
+    def test_save_overwrite_snapshots_history(self):
+        """覆盖留档：整档覆盖前旧版 content/hotwords 进 business_context_history。"""
+        from apps.api.main import BusinessContextHistory
+
+        save = _tool(getattr(mcp_asr.save_context, "fn", mcp_asr.save_context))
+        with patch.object(mcp_asr, "_key_principal", _fake_principal):
+            save(content="历史 v1 原始定稿", hotwords="热词A", scene="历史场景")
+            save(content="历史 v2 重建版", hotwords="热词B", scene="历史场景")
+        with self.SessionLocal() as session:
+            snaps = (
+                session.query(BusinessContextHistory)
+                .filter_by(user_id=OWNER, session_key="scene:历史场景")
+                .order_by(BusinessContextHistory.created_at.desc())
+                .all()
+            )
+        self.assertEqual(len(snaps), 1)
+        self.assertEqual(snaps[0].content, "历史 v1 原始定稿")
+        self.assertEqual(snaps[0].hotwords, "热词A")
+        self.assertEqual(snaps[0].replaced_by, "model")
+
     def test_list_scenes_returns_only_scene_rows(self):
         save = _tool(getattr(mcp_asr.save_context, "fn", mcp_asr.save_context))
         with patch.object(mcp_asr, "_key_principal", _fake_principal):
