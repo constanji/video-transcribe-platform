@@ -307,7 +307,7 @@ class BusinessContext(Base):
     session_key: Mapped[str] = mapped_column(String(128), default="__user__")
     content: Mapped[str] = mapped_column(Text)
     hotwords: Mapped[str | None] = mapped_column(Text, nullable=True)
-    source: Mapped[str] = mapped_column(String(16), default="user")
+    source: Mapped[str] = mapped_column(String(64), default="user")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
     updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc), onupdate=lambda: datetime.now(timezone.utc))
 
@@ -329,7 +329,7 @@ class BusinessContextHistory(Base):
     session_key: Mapped[str] = mapped_column(String(128))
     content: Mapped[str] = mapped_column(Text)
     hotwords: Mapped[str | None] = mapped_column(Text, nullable=True)
-    source: Mapped[str] = mapped_column(String(16))
+    source: Mapped[str] = mapped_column(String(64))
     replaced_by: Mapped[str | None] = mapped_column(String(16), nullable=True)  # 触发覆盖的写入来源 user/model
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=lambda: datetime.now(timezone.utc))
 
@@ -394,6 +394,9 @@ with engine.begin() as conn:
             "ALTER TABLE meetings ADD COLUMN IF NOT EXISTS user_id VARCHAR(36)",
             "ALTER TABLE meetings ADD COLUMN IF NOT EXISTS hotwords TEXT",
             "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS user_id VARCHAR(36)",
+            # 租户共享把来源记成 shared_by:{tenantId}:{userId}（约 60 字符），16 装不下会 500
+            "ALTER TABLE business_contexts ALTER COLUMN source TYPE VARCHAR(64)",
+            "ALTER TABLE business_context_history ALTER COLUMN source TYPE VARCHAR(64)",
             "CREATE INDEX IF NOT EXISTS ix_video_assets_user_id ON video_assets(user_id)",
             "CREATE INDEX IF NOT EXISTS ix_meetings_user_id ON meetings(user_id)",
             "CREATE INDEX IF NOT EXISTS ix_api_keys_user_id ON api_keys(user_id)",
