@@ -15,6 +15,7 @@ from typing import Any
 from urllib.parse import urlparse
 
 import httpx
+
 from fastapi import (
     APIRouter,
     BackgroundTasks,
@@ -31,6 +32,10 @@ from fastapi import (
 from pydantic import BaseModel, Field
 from sqlalchemy import String, cast, or_, select
 from sqlalchemy.orm import Session
+
+# MOSS 对低电平噪声块可能吐整段「时间戳+说话人标签流」（[0.12][S02][0.14]…几百组，无正文），
+# 或只剩头部标签（"[0.00][S01][0.50]"）。逐条与兜底两处都要拦，别当字幕下发。
+_TAG_ONLY_RE = re.compile(r"^(?:\[[^\]\[]*\]\s*)+$")
 
 router = APIRouter()
 
@@ -1015,20 +1020,24 @@ async def live_meeting(websocket: WebSocket, meeting_id: str, api_key: str | Non
                 await websocket.send_json({"type": "error", "seq": seq, "message": str(exc)})
                 continue
             # 防御：MOSS 对纯噪声块可能返回只剩头部标签的文本（如 "[0.00][S01][0.50]"），别当字幕下发。
-            _tag_only = re.compile(r"^(?:\[[^\]\[]*\]\s*)+$")
             segments = [
                 item
                 for item in (result.get("segments") or [])
-                if str(item.get("text") or "").strip() and not _tag_only.match(str(item.get("text")).strip())
+                if str(item.get("text") or "").strip() and not _TAG_ONLY_RE.match(str(item.get("text")).strip())
             ]
             if not segments and str(result.get("text") or "").strip():
-                segments = [{
-                    "text": result["text"].strip(),
-                    "start_ms": offset_ms,
-                    "end_ms": offset_ms,
-                    "speaker": None,
-                    "is_final": True,
-                }]
+                # 兜底同样要过 tag-only 检查：整块退化为标签流时逐条过滤会把 segments 全拦空，
+                # 而顶层 text 就是同一堵标签墙——不过检查会把垃圾原样下发进直播
+                # 并随 finalize 归档进终稿（2026-12-07 实测泄漏）。
+                _fallback_text = str(result["text"]).strip()
+                if not _TAG_ONLY_RE.match(_fallback_text):
+                    segments = [{
+                        "text": _fallback_text,
+                        "start_ms": offset_ms,
+                        "end_ms": offset_ms,
+                        "speaker": None,
+                        "is_final": True,
+                    }]
             for item in segments:
                 item["seq"] = seq
                 item["is_partial"] = False

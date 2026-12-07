@@ -888,6 +888,9 @@ def _worker_main(conn) -> None:
 
 # MOSS-Transcribe-Diarize 原始输出行的头部标签：[0.00][S01][0.52]
 _MOSS_HEADER_RE = re.compile(r"\[\d+(?:\.\d+)?\]\[[Ss]\d+\]\[\d+(?:\.\d+)?\]")
+# 整段退化为标签流（[0.12][S02][0.14][0.30][0.30][S01]…几百组，无任何正文）：
+# 低电平噪声块上模型偶发输出。剥头部标签（每行只剥一组）拦不住这种，须整段判定。
+_TAG_STREAM_RE = re.compile(r"^(?:\[[^\]\[]*\]\s*)+$")
 
 
 def _strip_moss_header(text: str) -> str:
@@ -909,7 +912,8 @@ def _segments_from_funasr(result: Any, fallback_end_ms: float) -> list[dict[str,
         segments = []
         for item in sentence_info:
             text = _strip_moss_header(str(item.get("text", "")))
-            if not text:
+            if not text or _TAG_STREAM_RE.match(text):
+                # 剥完头部标签后仍为空或仍是纯标签流（低电平噪声块退化输出）→ 丢弃
                 continue
             start = item.get("start", 0)
             end = item.get("end", start)
@@ -925,9 +929,10 @@ def _segments_from_funasr(result: Any, fallback_end_ms: float) -> list[dict[str,
         if segments:
             return segments
     text = _strip_moss_header(str(payload.get("text", ""))) if isinstance(payload, dict) else str(payload).strip()
-    if not text:
+    if not text or _TAG_STREAM_RE.match(text):
         # 纯静音/噪声块：模型只吐 [0.00][S01][0.50] 头部标签没有文字，
         # 剥掉标签后为空就整段丢弃，别把标签行当正文返回。
+        # 整段标签流（几百组时间戳+说话人标签交错）同理丢弃（2026-12-07 实测泄漏）。
         return []
     return [{"text": text, "start_ms": 0.0, "end_ms": fallback_end_ms, "speaker": None, "is_final": True}]
 
